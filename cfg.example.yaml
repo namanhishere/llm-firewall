@@ -1,0 +1,20 @@
+# Local AI Gateway Example Configuration
+# Copy to cfg.yaml and customize for your deployment.
+# cfg.yaml is git-ignored and may contain secrets.
+
+server:
+  host: "127.0.0.1"
+  port: 8080
+
+database:
+  path: "data/gateway.db"
+
+crypto:
+  # Path to the age X25519 private key file used for secret alias encryption.
+  # Generate via: age-keygen -o /etc/gateway/age.key
+  age_private_key_path: "/etc/gateway/age.key"
+
+bootstrap:
+  # Initial admin bootstrap token. Set via GATEWAY_BOOTSTRAP_TOKEN env var.
+  # Used to create the first admin user on startup.
+  token: ""

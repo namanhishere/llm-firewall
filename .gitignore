@@ -1,0 +1,39 @@
+# === Binary ===
+gateway
+*.test
+*.out
+*.prof
+
+# === Database ===
+data/*.db
+data/*.db-shm
+data/*.db-wal
+data/*.db-journal
+
+# === Configuration & Secrets ===
+cfg.yaml
+.env
+*.age
+*.key
+*.pem
+
+# === UI ===
+ui/dist/
+ui/node_modules/
+
+# === OS ===
+.DS_Store
+Thumbs.db
+
+# === Editor ===
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# === OpenCode ===
+.omo/
+
+# === Misc ===
+data copy/

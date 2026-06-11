@@ -1,0 +1,11 @@
+services:
+  gateway:
+    build: .
+    ports:
+      - "8088:8080"
+    volumes:
+      - ./cfg.yaml:/cfg.yaml:ro
+      - ./data:/data
+    environment:
+      - GATEWAY_BOOTSTRAP_TOKEN=conchocaobangbopc
+    restart: unless-stopped

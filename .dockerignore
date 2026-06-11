@@ -1,0 +1,29 @@
+# Git
+.git
+.gitignore
+
+# Node
+ui/node_modules
+
+# Data
+data/
+*.db
+
+# Config secrets
+cfg.yaml
+
+# Build artifacts
+/gateway
+
+# IDE
+.idea
+.vscode
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Docker
+Dockerfile
+.dockerignore
+docker-compose*.yml

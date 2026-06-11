@@ -1,0 +1,9 @@
+version: "2"
+sql:
+  - engine: "sqlite"
+    schema: "internal/db/schema.sql"
+    queries: "internal/db/query.sql"
+    gen:
+      go:
+        package: "sqlc"
+        out: "internal/db/sqlc"
