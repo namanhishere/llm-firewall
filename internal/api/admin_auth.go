@@ -62,7 +62,7 @@ func (h *AdminAuthHandler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token, err := auth.GenerateToken(admin.Username, h.jwtSecret, h.tokenTTL)
+	token, err := auth.GenerateToken(admin.Username, h.jwtSecret, h.tokenTTL, true)
 	if err != nil {
 		WriteError(w, api_error.ErrUnauthorized("failed to generate token"))
 		return

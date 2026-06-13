@@ -10,10 +10,11 @@ import (
 // Claims wraps jwt.RegisteredClaims for JWT token payloads.
 type Claims struct {
 	jwt.RegisteredClaims
+	IsAdmin bool `json:"is_admin,omitempty"`
 }
 
 // GenerateToken creates a new HS256-signed JWT with sub, iat, and exp claims.
-func GenerateToken(username string, secret []byte, ttl time.Duration) (string, error) {
+func GenerateToken(username string, secret []byte, ttl time.Duration, isAdmin bool) (string, error) {
 	now := time.Now()
 	claims := Claims{
 		RegisteredClaims: jwt.RegisteredClaims{
@@ -21,6 +22,7 @@ func GenerateToken(username string, secret []byte, ttl time.Duration) (string, e
 			IssuedAt:  jwt.NewNumericDate(now),
 			ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),
 		},
+		IsAdmin: isAdmin,
 	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	return token.SignedString(secret)
@@ -59,5 +61,6 @@ func RefreshToken(tokenString string, secret []byte, newTTL time.Duration) (stri
 		return "", fmt.Errorf("refresh token: token expires in %s, must be within 15m of expiry", timeToExpiry.Truncate(time.Second))
 	}
 
-	return GenerateToken(claims.Subject, secret, newTTL)
+	isAdmin := claims.IsAdmin
+	return GenerateToken(claims.Subject, secret, newTTL, isAdmin)
 }

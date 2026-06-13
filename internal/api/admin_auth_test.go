@@ -191,7 +191,7 @@ func TestHandleRefresh_ValidToken(t *testing.T) {
 
 	// Generate a token within the refresh window (15 min)
 	shortTTL := 14 * time.Minute
-	token, err := auth.GenerateToken("admin", secret, shortTTL)
+	token, err := auth.GenerateToken("admin", secret, shortTTL, false)
 	if err != nil {
 		t.Fatalf("failed to generate token: %v", err)
 	}
@@ -231,7 +231,7 @@ func TestHandleRefresh_ExpiredToken(t *testing.T) {
 	handler, _, secret := setupAuthTest()
 
 	// Generate a token that expires very quickly
-	token, err := auth.GenerateToken("admin", secret, 1*time.Millisecond)
+	token, err := auth.GenerateToken("admin", secret, 1*time.Millisecond, false)
 	if err != nil {
 		t.Fatalf("failed to generate token: %v", err)
 	}
@@ -286,7 +286,7 @@ func TestHandleRefresh_WrongSecret(t *testing.T) {
 
 	// Generate token with a different secret
 	differentSecret := []byte("different-secret-for-testing!!!")
-	token, err := auth.GenerateToken("admin", differentSecret, 14*time.Minute)
+	token, err := auth.GenerateToken("admin", differentSecret, 14*time.Minute, false)
 	if err != nil {
 		t.Fatalf("failed to generate token: %v", err)
 	}
@@ -306,7 +306,7 @@ func TestHandleRefresh_TokenOutsideRefreshWindow(t *testing.T) {
 	handler, _, secret := setupAuthTest()
 
 	// Token with 1 hour TTL — well outside the 15-min refresh window
-	token, err := auth.GenerateToken("admin", secret, 1*time.Hour)
+	token, err := auth.GenerateToken("admin", secret, 1*time.Hour, false)
 	if err != nil {
 		t.Fatalf("failed to generate token: %v", err)
 	}
@@ -326,7 +326,7 @@ func TestHandleRefresh_ExtendsExpiry(t *testing.T) {
 	handler, _, secret := setupAuthTest()
 
 	shortTTL := 14 * time.Minute
-	token, err := auth.GenerateToken("admin", secret, shortTTL)
+	token, err := auth.GenerateToken("admin", secret, shortTTL, false)
 	if err != nil {
 		t.Fatalf("failed to generate token: %v", err)
 	}

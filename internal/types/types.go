@@ -34,7 +34,7 @@ type User struct {
 	ID                     int64     `json:"id"`
 	Username               string    `json:"username"`
 	InternalUserID         string    `json:"internal_user_id"`
-	APITokenHash           string    `json:"api_token_hash"`
+	APITokenHash           string    `json:"-"`
 	AllowedProviders       []string  `json:"allowed_providers"`
 	AllowedModels          []string  `json:"allowed_models"`
 	DailyTokenQuota        int64     `json:"daily_token_quota"`
@@ -149,7 +149,7 @@ type SafetyEvent struct {
 type AdminUser struct {
 	ID           int64     `json:"id"`
 	Username     string    `json:"username"`
-	PasswordHash string    `json:"password_hash"`
+	PasswordHash string    `json:"-"`
 	CreatedAt    time.Time `json:"created_at"`
 }
 

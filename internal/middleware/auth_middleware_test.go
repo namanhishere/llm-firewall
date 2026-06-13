@@ -178,7 +178,7 @@ func TestAuthenticate_ValidJWT_AttachesAdminUser(t *testing.T) {
 	secret := []byte("super-secret-key")
 	store.adminUsers["admin"] = &types.AdminUser{Username: "admin"}
 
-	token, err := auth.GenerateToken("admin", secret, 1*time.Hour)
+	token, err := auth.GenerateToken("admin", secret, 1*time.Hour, false)
 	if err != nil {
 		t.Fatalf("failed to generate JWT: %v", err)
 	}
@@ -208,7 +208,7 @@ func TestAuthenticate_ExpiredJWT_Returns401(t *testing.T) {
 	store.adminUsers["admin"] = &types.AdminUser{Username: "admin"}
 
 	// Generate a token that expired 1 hour ago
-	token, err := auth.GenerateToken("admin", secret, -1*time.Hour)
+	token, err := auth.GenerateToken("admin", secret, -1*time.Hour, false)
 	if err != nil {
 		t.Fatalf("failed to generate JWT: %v", err)
 	}
@@ -231,7 +231,7 @@ func TestAuthenticate_TamperedJWT_Returns401(t *testing.T) {
 	secret := []byte("super-secret-key")
 	store.adminUsers["admin"] = &types.AdminUser{Username: "admin"}
 
-	token, err := auth.GenerateToken("admin", secret, 1*time.Hour)
+	token, err := auth.GenerateToken("admin", secret, 1*time.Hour, false)
 	if err != nil {
 		t.Fatalf("failed to generate JWT: %v", err)
 	}
@@ -327,7 +327,7 @@ func TestRequireAdmin_AdminUser_Returns200(t *testing.T) {
 	secret := []byte("super-secret-key")
 	store.adminUsers["admin"] = &types.AdminUser{Username: "admin"}
 
-	token, err := auth.GenerateToken("admin", secret, 1*time.Hour)
+	token, err := auth.GenerateToken("admin", secret, 1*time.Hour, false)
 	if err != nil {
 		t.Fatalf("failed to generate JWT: %v", err)
 	}
@@ -391,7 +391,7 @@ func TestAuthenticate_WrongSecret_Returns401(t *testing.T) {
 	store.adminUsers["admin"] = &types.AdminUser{Username: "admin"}
 
 	// Generate token with secret "correct-key"
-	token, err := auth.GenerateToken("admin", []byte("correct-key"), 1*time.Hour)
+	token, err := auth.GenerateToken("admin", []byte("correct-key"), 1*time.Hour, false)
 	if err != nil {
 		t.Fatalf("failed to generate JWT: %v", err)
 	}
@@ -415,7 +415,7 @@ func TestAuthenticate_JWTAdminNotFound_Returns401(t *testing.T) {
 	secret := []byte("super-secret-key")
 	// Admin "admin" is NOT added to the store
 
-	token, err := auth.GenerateToken("admin", secret, 1*time.Hour)
+	token, err := auth.GenerateToken("admin", secret, 1*time.Hour, false)
 	if err != nil {
 		t.Fatalf("failed to generate JWT: %v", err)
 	}

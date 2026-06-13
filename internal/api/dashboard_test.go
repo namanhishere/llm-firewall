@@ -453,12 +453,20 @@ func TestHandleProviders_ReturnsProviderStats(t *testing.T) {
 		t.Errorf("status = %d, want %d", w.Code, http.StatusOK)
 	}
 
-	stats := decodeDashboardArray(t, w.Body.Bytes())
+	var resp map[string]interface{}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+
+	stats, ok := resp["provider_health"].([]interface{})
+	if !ok {
+		t.Fatalf("provider_health is not an array")
+	}
 	if len(stats) != 2 {
 		t.Errorf("stats length = %d, want 2", len(stats))
 	}
 
-	first := stats[0]
+	first := stats[0].(map[string]interface{})
 	if name, _ := first["provider_name"].(string); name != "anthropic" {
 		t.Errorf("first provider = %q, want anthropic", name)
 	}
@@ -513,9 +521,13 @@ func TestHandleProviders_NilResult_ReturnsEmptyArray(t *testing.T) {
 		t.Errorf("status = %d, want %d", w.Code, http.StatusOK)
 	}
 
-	var stats []interface{}
-	if err := json.Unmarshal(w.Body.Bytes(), &stats); err != nil {
+	var resp map[string]interface{}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("failed to decode: %v", err)
+	}
+	stats, ok := resp["provider_health"].([]interface{})
+	if !ok {
+		t.Fatalf("provider_health is not an array")
 	}
 	if len(stats) != 0 {
 		t.Errorf("expected empty array, got %d items", len(stats))

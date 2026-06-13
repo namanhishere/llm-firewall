@@ -2,9 +2,55 @@ package types
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 )
+
+// --- Sensitive Field Exclusion ---
+
+func TestUserJSONExcludesAPITokenHash(t *testing.T) {
+	u := User{
+		ID:                     1,
+		Username:               "alice",
+		InternalUserID:         "usr_abc123",
+		APITokenHash:           "super_secret_hash_value",
+		AllowedProviders:       []string{"anthropic"},
+		AllowedModels:          []string{"claude-3-opus"},
+		DailyTokenQuota:        100000,
+		MonthlyTokenQuota:      3000000,
+		CommandPermissionLevel: PermHigh,
+		Enabled:                true,
+	}
+
+	data, err := json.Marshal(u)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	jsonStr := string(data)
+	if strings.Contains(jsonStr, "password_hash") || strings.Contains(jsonStr, "api_token_hash") {
+		t.Errorf("JSON output contains sensitive hash field: %s", jsonStr)
+	}
+}
+
+func TestAdminUserJSONExcludesPasswordHash(t *testing.T) {
+	au := AdminUser{
+		ID:           1,
+		Username:     "admin",
+		PasswordHash: "super_secret_bcrypt_hash",
+	}
+
+	data, err := json.Marshal(au)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	jsonStr := string(data)
+	if strings.Contains(jsonStr, "password_hash") {
+		t.Errorf("JSON output contains password_hash: %s", jsonStr)
+	}
+}
 
 // --- Constants ---
 
