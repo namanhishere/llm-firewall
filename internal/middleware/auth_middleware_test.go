@@ -41,6 +41,15 @@ func (m *mockUserStore) GetAdminUserByUsername(username string) (*types.AdminUse
 	return admin, nil
 }
 
+func (m *mockUserStore) GetAdminUserByID(id int64) (*types.AdminUser, error) {
+	for _, admin := range m.adminUsers {
+		if admin.ID == id {
+			return admin, nil
+		}
+	}
+	return nil, nil
+}
+
 // statusHandler writes 200 with the context user info.
 var statusHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 	userOk := r.Context().Value(CtxKeyUser) != nil
@@ -63,8 +72,8 @@ var statusHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request
 
 // ---- Helpers ----
 
-func newAuthMiddleware(store UserStore, jwtSecret []byte) *AuthMiddleware {
-	return NewAuthMiddleware(store, jwtSecret)
+func newAuthMiddleware(store UserStore, sessionStore SessionStore, sm *auth.SessionManager, jwtSecret []byte) *AuthMiddleware {
+	return NewAuthMiddleware(store, sessionStore, sm, jwtSecret)
 }
 
 func makeRequest(mw *AuthMiddleware, method string, path string, headers map[string]string) *httptest.ResponseRecorder {
@@ -84,7 +93,7 @@ func makeRequest(mw *AuthMiddleware, method string, path string, headers map[str
 
 func TestAuthenticate_NoToken_Returns401(t *testing.T) {
 	store := newMockUserStore()
-	mw := newAuthMiddleware(store, []byte("secret"))
+	mw := newAuthMiddleware(store, nil, nil, []byte("secret"))
 
 	rec := makeRequest(mw, "GET", "/v1/chat", nil)
 
@@ -106,7 +115,7 @@ func TestAuthenticate_ValidAPIToken_AttachesUser(t *testing.T) {
 	}
 	store.users[hash] = &types.User{Username: "testuser", APITokenHash: hash, Enabled: true}
 
-	mw := newAuthMiddleware(store, []byte("secret"))
+	mw := newAuthMiddleware(store, nil, nil, []byte("secret"))
 
 	rec := makeRequest(mw, "POST", "/v1/chat", map[string]string{
 		"x-api-key": rawToken,
@@ -133,7 +142,7 @@ func TestAuthenticate_ValidAPIToken_Bearer_AttachesUser(t *testing.T) {
 	}
 	store.users[hash] = &types.User{Username: "testuser", APITokenHash: hash, Enabled: true}
 
-	mw := newAuthMiddleware(store, []byte("secret"))
+	mw := newAuthMiddleware(store, nil, nil, []byte("secret"))
 
 	rec := makeRequest(mw, "POST", "/v1/chat", map[string]string{
 		"Authorization": "Bearer " + rawToken,
@@ -157,7 +166,7 @@ func TestAuthenticate_InvalidAPIToken_Returns401(t *testing.T) {
 		t.Fatalf("failed to generate API token: %v", err)
 	}
 
-	mw := newAuthMiddleware(store, []byte("secret"))
+	mw := newAuthMiddleware(store, nil, nil, []byte("secret"))
 
 	rec := makeRequest(mw, "POST", "/v1/chat", map[string]string{
 		"x-api-key": rawToken,
@@ -183,7 +192,7 @@ func TestAuthenticate_ValidJWT_AttachesAdminUser(t *testing.T) {
 		t.Fatalf("failed to generate JWT: %v", err)
 	}
 
-	mw := newAuthMiddleware(store, secret)
+	mw := newAuthMiddleware(store, nil, nil, secret)
 
 	rec := makeRequest(mw, "GET", "/admin/users", map[string]string{
 		"Authorization": "Bearer " + token,
@@ -213,7 +222,7 @@ func TestAuthenticate_ExpiredJWT_Returns401(t *testing.T) {
 		t.Fatalf("failed to generate JWT: %v", err)
 	}
 
-	mw := newAuthMiddleware(store, secret)
+	mw := newAuthMiddleware(store, nil, nil, secret)
 
 	rec := makeRequest(mw, "GET", "/admin/users", map[string]string{
 		"Authorization": "Bearer " + token,
@@ -250,7 +259,7 @@ func TestAuthenticate_TamperedJWT_Returns401(t *testing.T) {
 	parts[1] = string(payload)
 	tamperedToken := strings.Join(parts, ".")
 
-	mw := newAuthMiddleware(store, secret)
+	mw := newAuthMiddleware(store, nil, nil, secret)
 
 	rec := makeRequest(mw, "GET", "/admin/users", map[string]string{
 		"Authorization": "Bearer " + tamperedToken,
@@ -265,7 +274,7 @@ func TestAuthenticate_TamperedJWT_Returns401(t *testing.T) {
 
 func TestAuthenticate_HealthPath_PassesThrough(t *testing.T) {
 	store := newMockUserStore()
-	mw := newAuthMiddleware(store, []byte("secret"))
+	mw := newAuthMiddleware(store, nil, nil, []byte("secret"))
 
 	rec := makeRequest(mw, "GET", "/health", nil)
 
@@ -283,7 +292,7 @@ func TestAuthenticate_HealthPathWithToken_PassesThrough(t *testing.T) {
 		t.Fatalf("failed to generate API token: %v", err)
 	}
 	store.users[hash] = &types.User{Username: "testuser", APITokenHash: hash}
-	mw := newAuthMiddleware(store, []byte("secret"))
+	mw := newAuthMiddleware(store, nil, nil, []byte("secret"))
 
 	rec := makeRequest(mw, "GET", "/health", map[string]string{
 		"x-api-key": rawToken,
@@ -304,7 +313,7 @@ func TestRequireAdmin_NonAdminUser_Returns403(t *testing.T) {
 	}
 	store.users[hash] = &types.User{Username: "testuser", APITokenHash: hash}
 
-	mw := newAuthMiddleware(store, []byte("secret"))
+	mw := newAuthMiddleware(store, nil, nil, []byte("secret"))
 
 	// Chain: Authenticate → RequireAdmin → handler
 	handler := RequireAdmin(statusHandler)
@@ -332,7 +341,7 @@ func TestRequireAdmin_AdminUser_Returns200(t *testing.T) {
 		t.Fatalf("failed to generate JWT: %v", err)
 	}
 
-	mw := newAuthMiddleware(store, secret)
+	mw := newAuthMiddleware(store, nil, nil, secret)
 
 	// Chain: Authenticate → RequireAdmin → handler
 	handler := RequireAdmin(statusHandler)
@@ -397,7 +406,7 @@ func TestAuthenticate_WrongSecret_Returns401(t *testing.T) {
 	}
 
 	// But use a different secret in the middleware
-	mw := newAuthMiddleware(store, []byte("different-key"))
+	mw := newAuthMiddleware(store, nil, nil, []byte("different-key"))
 
 	rec := makeRequest(mw, "GET", "/admin/users", map[string]string{
 		"Authorization": "Bearer " + token,
@@ -420,7 +429,7 @@ func TestAuthenticate_JWTAdminNotFound_Returns401(t *testing.T) {
 		t.Fatalf("failed to generate JWT: %v", err)
 	}
 
-	mw := newAuthMiddleware(store, secret)
+	mw := newAuthMiddleware(store, nil, nil, secret)
 
 	rec := makeRequest(mw, "GET", "/admin/users", map[string]string{
 		"Authorization": "Bearer " + token,
@@ -435,7 +444,7 @@ func TestAuthenticate_JWTAdminNotFound_Returns401(t *testing.T) {
 
 func TestAuthenticate_UnknownTokenFormat_Returns401(t *testing.T) {
 	store := newMockUserStore()
-	mw := newAuthMiddleware(store, []byte("secret"))
+	mw := newAuthMiddleware(store, nil, nil, []byte("secret"))
 
 	rec := makeRequest(mw, "GET", "/v1/chat", map[string]string{
 		"Authorization": "Bearer notavalidjwt.nordots",

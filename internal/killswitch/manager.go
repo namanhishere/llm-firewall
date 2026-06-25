@@ -132,6 +132,10 @@ func (ks *KillSwitch) IsProviderDisabled(providerID int64) bool {
 //   - If ctx contains a *types.AdminUser or *types.User whose ID matches a
 //     disabled-user entry, returns true, "user is disabled".
 //
+// Per-provider override:
+//   - If ctx contains a provider ID matching a disabled-provider entry,
+//     returns true, "provider is disabled".
+//
 // Returns (false, "") when no blocking condition applies.
 func (ks *KillSwitch) IsBlocked(ctx context.Context) (bool, string) {
 	ks.mu.RLock()
@@ -146,7 +150,12 @@ func (ks *KillSwitch) IsBlocked(ctx context.Context) (bool, string) {
 		return true, "commands are disabled"
 	}
 
-	// Per-user disable check via context
+	if providerID, ok := ctx.Value(contextkeys.ProviderIDKey).(int64); ok {
+		if ks.disabledProviders[providerID] {
+			return true, "provider is disabled"
+		}
+	}
+
 	userVal, ok := contextkeys.GetUser(ctx)
 	if !ok {
 		return false, ""

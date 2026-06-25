@@ -3,213 +3,209 @@
 package commands
 
 import (
+	"context"
 	"fmt"
-	"regexp"
-	"strconv"
-	"strings"
-	"sync"
 	"time"
 
 	"github.com/example/local-ai-gateway/internal/types"
 )
 
-// ApprovalPattern represents a regex pattern that can auto-approve or auto-deny
-// commands matching it. Patterns are stored as compiled regex strings.
-type ApprovalPattern struct {
-	ID         int64
-	Pattern    string // compiled regex string
-	IsApproved bool   // true = auto-approve, false = auto-deny
-	CreatedAt  time.Time
+// DefaultApprovalTTL is the default time-to-live for pending approvals.
+const DefaultApprovalTTL = 15 * time.Minute
+
+// ApprovalConfig holds configuration for the ApprovalService.
+type ApprovalConfig struct {
+	TTL time.Duration // Time-to-live for pending approvals. Defaults to DefaultApprovalTTL.
 }
 
-// ApprovalStore is the persistence interface for command checks and approval patterns.
-// Implementations may use SQLite, in-memory maps (for testing), or other backends.
-type ApprovalStore interface {
-	InsertCommandCheck(check *types.CommandCheck) error
-	GetPendingChecks() ([]*types.CommandCheck, error)
-	UpdateCheckStatus(checkID int64, status string) error
-	InsertApprovalPattern(pattern *ApprovalPattern) error
-	ListApprovalPatterns() ([]*ApprovalPattern, error)
-	DeleteApprovalPattern(patternID int64) error
+// ApprovalRepository defines the persistence operations for command approvals.
+type ApprovalRepository interface {
+	InsertCommandApproval(approval *types.CommandApproval) error
+	GetCommandApprovalByCheckID(commandCheckID int64) (*types.CommandApproval, error)
+	GetCommandApprovalByID(id int64) (*types.CommandApproval, error)
+	ListPendingCommandApprovals() ([]types.CommandApproval, error)
+	ApproveCommandApproval(id int64, approvedBy, reason string) error
+	RejectCommandApproval(id int64, approvedBy, reason string) error
+	ExpireCommandApproval(id int64) error
+	ExpirePendingCommandApprovals() error
 }
 
-// AuditLogger is a minimal interface for recording approval-related audit events.
-// It avoids importing the full audit package to keep this module self-contained.
-type AuditLogger interface {
-	LogApprovalAction(action, target string)
+// ApprovalService manages the lifecycle of command approval requests.
+// It handles creating pending approvals with TTL, approving/rejecting decisions,
+// and enforcing that expired approvals cannot be approved.
+type ApprovalService struct {
+	repo   ApprovalRepository
+	config ApprovalConfig
 }
 
-// ApprovalQueue stores and manages pending HIGH-risk command checks for admin review.
-// It supports approve/reject workflows and pattern-based auto-approval/deny rules.
-//
-// Patterns are simple glob-like strings (e.g., "git push *", "npm install *") that
-// are converted to anchored regular expressions internally.
-//
-// Concurrency-safe: all read operations use read-locks; write operations (queue,
-// approve, reject, add/remove patterns) use the store's own synchronization.
-type ApprovalQueue struct {
-	store       ApprovalStore
-	auditLogger AuditLogger
-	mu          sync.RWMutex
-}
-
-// NewApprovalQueue creates a new ApprovalQueue backed by the given store and logger.
-func NewApprovalQueue(store ApprovalStore, auditLogger AuditLogger) *ApprovalQueue {
-	return &ApprovalQueue{
-		store:       store,
-		auditLogger: auditLogger,
+// NewApprovalService creates a new ApprovalService with the given repository and config.
+// If config.TTL is zero, DefaultApprovalTTL is used.
+func NewApprovalService(repo ApprovalRepository, config ApprovalConfig) *ApprovalService {
+	if config.TTL <= 0 {
+		config.TTL = DefaultApprovalTTL
+	}
+	return &ApprovalService{
+		repo:   repo,
+		config: config,
 	}
 }
 
-// QueueCommand creates a CommandCheck for the given command and either stores it
-// for admin review (HIGH/MEDIUM/LOW) or auto-rejects it (BLOCK).
-//
-// BLOCK-level commands are NEVER stored — they return immediately with
-// decision="rejected". All other risk levels are stored with decision="pending_approval".
-//
-// The userID parameter is a string for flexibility; it is parsed to int64 for the
-// underlying CommandCheck.UserID field. Non-parseable strings result in UserID=0.
-//
-// Empty commands are rejected immediately without storage.
-func (q *ApprovalQueue) QueueCommand(cmdText string, userID string, riskLevel string, reason string) (*types.CommandCheck, error) {
-	trimmed := strings.TrimSpace(cmdText)
-	if trimmed == "" {
-		q.auditLogger.LogApprovalAction("reject_empty", "")
-		return &types.CommandCheck{
-			CommandText: cmdText,
-			Decision:    "rejected",
-			RiskLevel:   riskLevel,
-			Reason:      "empty command",
-			CreatedAt:   time.Now(),
-		}, nil
+// CreatePendingApproval creates a new pending approval record for a tool use command.
+// It stores the redacted command preview, tool name, source, and policy decision,
+// along with an expires_at timestamp based on the configured TTL.
+func (s *ApprovalService) CreatePendingApproval(ctx context.Context, toolUseInfo ToolUseInfo, userID int64, requestID string) (*types.CommandApproval, error) {
+	now := time.Now()
+	expiresAt := now.Add(s.config.TTL)
+
+	approval := &types.CommandApproval{
+		CommandCheckID:  0, // Will be set if linked to a command check
+		Status:          "pending",
+		Source:          requestID,
+		ToolName:        toolUseInfo.ToolName,
+		RedactedPayload:  toolUseInfo.RedactedPreview,
+		PolicyDecision:  "pending_approval",
+		ExpiresAt:       &expiresAt,
+		DecisionReason:  fmt.Sprintf("Command requires admin approval: %s", toolUseInfo.Command),
+		CreatedAt:       now,
 	}
 
-	uid, _ := strconv.ParseInt(userID, 10, 64)
-
-	check := &types.CommandCheck{
-		UserID:      uid,
-		CommandText: trimmed,
-		RiskLevel:   riskLevel,
-		Reason:      reason,
-		CreatedAt:   time.Now(),
+	if err := s.repo.InsertCommandApproval(approval); err != nil {
+		return nil, fmt.Errorf("approval: insert pending approval: %w", err)
 	}
 
-	// BLOCK commands: reject immediately, never store.
-	if riskLevel == types.RiskBlock {
-		check.Decision = "rejected"
-		q.auditLogger.LogApprovalAction("auto_reject_block", trimmed)
-		return check, nil
-	}
-
-	check.Decision = "pending_approval"
-
-	if err := q.store.InsertCommandCheck(check); err != nil {
-		return nil, fmt.Errorf("approval: insert check: %w", err)
-	}
-
-	q.auditLogger.LogApprovalAction("queue_command", fmt.Sprintf("cmd=%s risk=%s", trimmed, riskLevel))
-
-	return check, nil
+	return approval, nil
 }
 
-// ApproveCommand transitions a pending check to "approved" status and logs the action.
-func (q *ApprovalQueue) ApproveCommand(checkID int64) error {
-	if err := q.store.UpdateCheckStatus(checkID, "approved"); err != nil {
+// Approve transitions a pending approval to "approved" status.
+// Returns an error if the approval is not found, already resolved, or has expired.
+func (s *ApprovalService) Approve(ctx context.Context, approvalID int64, adminUsername, reason string) error {
+	// Check if approval exists and is not expired
+	approval, err := s.repo.GetCommandApprovalByID(approvalID)
+	if err != nil {
+		return fmt.Errorf("approval: lookup: %w", err)
+	}
+	if approval == nil {
+		return fmt.Errorf("approval %d not found", approvalID)
+	}
+
+	// Enforce: expired approvals cannot be approved
+	if approval.Status == "expired" {
+		return fmt.Errorf("approval %d has expired and cannot be approved", approvalID)
+	}
+	if approval.Status != "pending" {
+		return fmt.Errorf("approval %d is already %s", approvalID, approval.Status)
+	}
+
+	if err := s.repo.ApproveCommandApproval(approvalID, adminUsername, reason); err != nil {
 		return fmt.Errorf("approval: approve: %w", err)
 	}
-	q.auditLogger.LogApprovalAction("approve_command", strconv.FormatInt(checkID, 10))
+
 	return nil
 }
 
-// RejectCommand transitions a pending check to "rejected" status and logs the action.
-func (q *ApprovalQueue) RejectCommand(checkID int64) error {
-	if err := q.store.UpdateCheckStatus(checkID, "rejected"); err != nil {
+// Reject transitions a pending approval to "rejected" status.
+// Returns an error if the approval is not found, already resolved, or has expired.
+func (s *ApprovalService) Reject(ctx context.Context, approvalID int64, adminUsername, reason string) error {
+	// Check if approval exists and is not expired
+	approval, err := s.repo.GetCommandApprovalByID(approvalID)
+	if err != nil {
+		return fmt.Errorf("approval: lookup: %w", err)
+	}
+	if approval == nil {
+		return fmt.Errorf("approval %d not found", approvalID)
+	}
+
+	// Enforce: expired approvals cannot be rejected (they're already expired)
+	if approval.Status == "expired" {
+		return fmt.Errorf("approval %d has already expired", approvalID)
+	}
+	if approval.Status != "pending" {
+		return fmt.Errorf("approval %d is already %s", approvalID, approval.Status)
+	}
+
+	if err := s.repo.RejectCommandApproval(approvalID, adminUsername, reason); err != nil {
 		return fmt.Errorf("approval: reject: %w", err)
 	}
-	q.auditLogger.LogApprovalAction("reject_command", strconv.FormatInt(checkID, 10))
-	return nil
-}
-
-// AddPattern compiles a glob-like pattern into a regex and stores it for future
-// pattern matching via CheckPatterns. The pattern syntax is simple glob:
-//   - "*" matches any sequence of characters
-//   - All other regex metacharacters are escaped
-//
-// Examples: "git push *", "npm install *", "rm *"
-func (q *ApprovalQueue) AddPattern(pattern string, isApproved bool) error {
-	reStr := globToRegex(pattern)
-	if _, err := regexp.Compile(reStr); err != nil {
-		return fmt.Errorf("approval: invalid pattern %q: %w", pattern, err)
-	}
-
-	p := &ApprovalPattern{
-		Pattern:    reStr,
-		IsApproved: isApproved,
-		CreatedAt:  time.Now(),
-	}
-
-	if err := q.store.InsertApprovalPattern(p); err != nil {
-		return fmt.Errorf("approval: add pattern: %w", err)
-	}
-
-	q.auditLogger.LogApprovalAction("add_pattern", pattern)
 
 	return nil
 }
 
-// CheckPatterns tests a command against all stored patterns. It retrieves patterns
-// from the store on each call, ensuring it always uses the latest set.
-//
-// Returns (matched, isApproved). First match wins. If no pattern matches, returns
-// (false, false), meaning the command should proceed through the normal approval flow.
-func (q *ApprovalQueue) CheckPatterns(cmdText string) (matched bool, isApproved bool) {
-	patterns, err := q.store.ListApprovalPatterns()
+// GetPending returns all approvals that are currently pending.
+func (s *ApprovalService) GetPending(ctx context.Context) ([]types.CommandApproval, error) {
+	approvals, err := s.repo.ListPendingCommandApprovals()
 	if err != nil {
-		return false, false
+		return nil, fmt.Errorf("approval: list pending: %w", err)
 	}
-
-	for _, p := range patterns {
-		re, err := regexp.Compile(p.Pattern)
-		if err != nil {
-			continue
-		}
-		if re.MatchString(cmdText) {
-			return true, p.IsApproved
-		}
-	}
-	return false, false
+	return approvals, nil
 }
 
-// RemovePattern deletes a pattern by ID and logs the action.
-func (q *ApprovalQueue) RemovePattern(patternID int64) error {
-	if err := q.store.DeleteApprovalPattern(patternID); err != nil {
-		return fmt.Errorf("approval: remove pattern: %w", err)
+// GetByID retrieves a specific approval by its ID.
+// Returns nil if not found.
+func (s *ApprovalService) GetByID(ctx context.Context, id int64) (*types.CommandApproval, error) {
+	approval, err := s.repo.GetCommandApprovalByID(id)
+	if err != nil {
+		return nil, fmt.Errorf("approval: get by id: %w", err)
 	}
-	q.auditLogger.LogApprovalAction("remove_pattern", strconv.FormatInt(patternID, 10))
-	return nil
+	return approval, nil
 }
 
-// GetPendingChecks returns all command checks that are currently pending admin review.
-func (q *ApprovalQueue) GetPendingChecks() ([]*types.CommandCheck, error) {
-	return q.store.GetPendingChecks()
+// GetByCheckID retrieves an approval by its associated command check ID.
+// Returns nil if not found.
+func (s *ApprovalService) GetByCheckID(ctx context.Context, commandCheckID int64) (*types.CommandApproval, error) {
+	approval, err := s.repo.GetCommandApprovalByCheckID(commandCheckID)
+	if err != nil {
+		return nil, fmt.Errorf("approval: get by check id: %w", err)
+	}
+	return approval, nil
 }
 
-// globToRegex converts a simple glob-like pattern to an anchored regular expression.
-// "*" is the only wildcard (becomes ".*"). All other regex metacharacters are escaped.
-func globToRegex(pattern string) string {
-	var sb strings.Builder
-	sb.WriteString("^")
-	for _, r := range pattern {
-		switch r {
-		case '*':
-			sb.WriteString(".*")
-		case '.', '+', '?', '^', '$', '{', '}', '[', ']', '(', ')', '|', '\\':
-			sb.WriteByte('\\')
-			sb.WriteRune(r)
-		default:
-			sb.WriteRune(r)
-		}
+// IsApproved checks if a specific approval is in "approved" status.
+// Returns false if not found or not approved.
+func (s *ApprovalService) IsApproved(ctx context.Context, approvalID int64) bool {
+	approval, err := s.repo.GetCommandApprovalByID(approvalID)
+	if err != nil || approval == nil {
+		return false
 	}
-	sb.WriteString("$")
-	return sb.String()
+	return approval.Status == "approved"
+}
+
+// IsExpired checks if a specific approval has expired.
+// An approval is considered expired if its status is "expired" OR
+// if it's pending and past its expires_at timestamp.
+func (s *ApprovalService) IsExpired(ctx context.Context, approvalID int64) bool {
+	approval, err := s.repo.GetCommandApprovalByID(approvalID)
+	if err != nil || approval == nil {
+		return true // Not found = treat as expired
+	}
+
+	if approval.Status == "expired" {
+		return true
+	}
+
+	if approval.Status == "pending" && approval.ExpiresAt != nil {
+		return time.Now().After(*approval.ExpiresAt)
+	}
+
+	return false
+}
+
+// CanApprove checks if an approval can still be approved.
+// Returns false if the approval is expired, already resolved, or not found.
+func (s *ApprovalService) CanApprove(ctx context.Context, approvalID int64) bool {
+	approval, err := s.repo.GetCommandApprovalByID(approvalID)
+	if err != nil || approval == nil {
+		return false
+	}
+
+	// Already resolved states cannot be approved
+	if approval.Status != "pending" {
+		return false
+	}
+
+	// Check TTL expiry
+	if approval.ExpiresAt != nil && time.Now().After(*approval.ExpiresAt) {
+		return false
+	}
+
+	return true
 }

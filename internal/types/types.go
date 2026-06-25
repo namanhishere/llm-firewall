@@ -108,22 +108,34 @@ type CommandCheck struct {
 
 // CommandApproval records an administrator's approval or denial of a command check.
 type CommandApproval struct {
-	ID             int64     `json:"id"`
-	CommandCheckID int64     `json:"command_check_id"`
-	Status         string    `json:"status"`
-	ApprovedBy     string    `json:"approved_by"`
-	CreatedAt      time.Time `json:"created_at"`
+	ID              int64      `json:"id"`
+	CommandCheckID  int64     `json:"command_check_id"`
+	Status          string    `json:"status"`
+	ApprovedBy      string    `json:"approved_by,omitempty"`
+	Source          string    `json:"source"`
+	ToolName        string    `json:"tool_name"`
+	RedactedPayload string    `json:"redacted_payload"`
+	PolicyDecision  string    `json:"policy_decision"`
+	ExpiresAt       *time.Time `json:"expires_at,omitempty"`
+	ResolvedAt      *time.Time `json:"resolved_at,omitempty"`
+	DecisionReason  string    `json:"decision_reason"`
+	CreatedAt       time.Time `json:"created_at"`
 }
 
 // AuditLog stores an immutable record of an action for compliance and traceability.
 // Details uses json.RawMessage to defer parsing and retain exact JSON structure.
 type AuditLog struct {
-	ID        int64           `json:"id"`
-	Actor     string          `json:"actor"`
-	Action    string          `json:"action"`
-	Target    string          `json:"target"`
-	Details   json.RawMessage `json:"details"`
-	CreatedAt time.Time       `json:"created_at"`
+	ID           int64           `json:"id"`
+	Actor        string          `json:"actor"`
+	Action       string          `json:"action"`
+	Target       string          `json:"target"`
+	Details      json.RawMessage `json:"details"`
+	PrevHash     string          `json:"prev_hash"`
+	RecordHash   string          `json:"record_hash"`
+	ChainVersion int64           `json:"chain_version"`
+	RequestID    string          `json:"request_id"`
+	ActorType    string          `json:"actor_type"`
+	CreatedAt    time.Time       `json:"created_at"`
 }
 
 // QuotaUsage tracks token consumption for a user within a given period (day or month).
@@ -138,19 +150,62 @@ type QuotaUsage struct {
 
 // SafetyEvent represents a safety-related incident (content block, prompt injection, etc.).
 type SafetyEvent struct {
-	ID          int64     `json:"id"`
-	EventType   string    `json:"event_type"`
-	Description string    `json:"description"`
-	UserID      int64     `json:"user_id"`
-	CreatedAt   time.Time `json:"created_at"`
+	ID              int64      `json:"id"`
+	EventType       string     `json:"event_type"`
+	Description     string     `json:"description"`
+	UserID          int64      `json:"user_id"`
+	Stage           string     `json:"stage"`
+	Action          string     `json:"action"`
+	MatchedPatterns []string   `json:"matched_patterns"`
+	RedactedPreview string     `json:"redacted_preview"`
+	CreatedAt       time.Time  `json:"created_at"`
 }
 
 // AdminUser represents an administrator account for the management API.
 type AdminUser struct {
-	ID           int64     `json:"id"`
-	Username     string    `json:"username"`
-	PasswordHash string    `json:"-"`
-	CreatedAt    time.Time `json:"created_at"`
+	ID                  int64      `json:"id"`
+	Username            string     `json:"username"`
+	PasswordHash        string     `json:"-"`
+	MustChangePassword  bool       `json:"must_change_password"`
+	FailedLoginCount    int        `json:"failed_login_count"`
+	LockedUntil         *time.Time `json:"locked_until,omitempty"`
+	LastLoginAt         *time.Time `json:"last_login_at,omitempty"`
+	PasswordChangedAt   *time.Time `json:"password_changed_at,omitempty"`
+	CreatedAt           time.Time  `json:"created_at"`
+}
+
+// IsLocked checks if the account is currently locked based on locked_until.
+func (a *AdminUser) IsLocked() bool {
+	if a.LockedUntil == nil {
+		return false
+	}
+	return time.Now().Before(*a.LockedUntil)
+}
+
+// RemainingLockout returns the duration until lockout expires, or 0 if not locked.
+func (a *AdminUser) RemainingLockout() time.Duration {
+	if a.LockedUntil == nil {
+		return 0
+	}
+	remaining := time.Until(*a.LockedUntil)
+	if remaining < 0 {
+		return 0
+	}
+	return remaining
+}
+
+// AdminSession represents an active admin authentication session.
+type AdminSession struct {
+	ID               string     `json:"id"`
+	AdminUserID      int64      `json:"admin_user_id"`
+	RefreshTokenHash string     `json:"-"`
+	CsrfSecretHash   string     `json:"-"`
+	ExpiresAt        time.Time  `json:"expires_at"`
+	RevokedAt        *time.Time `json:"revoked_at,omitempty"`
+	LastSeenAt       *time.Time `json:"last_seen_at,omitempty"`
+	ClientIP         string     `json:"client_ip"`
+	UserAgent        string     `json:"user_agent"`
+	CreatedAt        time.Time  `json:"created_at"`
 }
 
 // --- DTOs ---
@@ -199,8 +254,20 @@ type LoginRequest struct {
 
 // LoginResponse is the token returned after successful admin authentication.
 type LoginResponse struct {
-	Token     string    `json:"token"`
-	ExpiresAt time.Time `json:"expires_at"`
+	Token               string    `json:"token"`
+	ExpiresAt           time.Time `json:"expires_at"`
+	MustChangePassword  bool      `json:"must_change_password"`
+}
+
+// PasswordChangeRequest is the payload for changing an admin password.
+type PasswordChangeRequest struct {
+	OldPassword string `json:"old_password"`
+	NewPassword string `json:"new_password"`
+}
+
+// PasswordChangeResponse is returned after a successful password change.
+type PasswordChangeResponse struct {
+	Message string `json:"message"`
 }
 
 // --- Dashboard Stats ---
@@ -227,4 +294,22 @@ type ProviderStat struct {
 	AvgLatencyMs float64 `json:"avg_latency_ms"`
 	ErrorRate    float64 `json:"error_rate"`
 	RequestCount int64   `json:"request_count"`
+}
+
+type SessionInfo struct {
+	SessionID string    `json:"session_id"`
+	ExpiresAt time.Time `json:"expires_at"`
+	CSRFToken string    `json:"csrf_token,omitempty"`
+	ClientIP  string    `json:"client_ip"`
+	UserAgent string    `json:"user_agent"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type SessionListResponse struct {
+	Sessions []*AdminSession `json:"sessions"`
+	Total    int             `json:"total"`
+}
+
+type RefreshResponse struct {
+	ExpiresAt time.Time `json:"expires_at"`
 }

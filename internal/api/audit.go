@@ -6,15 +6,13 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/example/local-ai-gateway/internal/audit"
 	api_error "github.com/example/local-ai-gateway/internal/errors"
 	"github.com/example/local-ai-gateway/internal/types"
 )
 
-// IsAdminFunc is set by the wire layer (or middleware) to provide admin authorization
-// checks without creating an import cycle. The default implementation denies all.
 var IsAdminFunc = func(_ context.Context) bool { return false }
 
-// AuditQuery encodes the query parameters for filtering and paginating audit logs.
 type AuditQuery struct {
 	Actor  string
 	Action string
@@ -25,26 +23,22 @@ type AuditQuery struct {
 	Offset int
 }
 
-// AuditRepository defines the data-access interface for listing audit logs.
-// ListAuditLogs returns the matching slice, the total count (before offset/limit),
-// and any error. Results should be sorted newest-first.
 type AuditRepository interface {
 	ListAuditLogs(query AuditQuery) ([]types.AuditLog, int64, error)
 }
 
-// AuditHandler serves GET /api/admin/logs (admin-only).
-type AuditHandler struct {
-	repo AuditRepository
+type AuditChainRepository interface {
+	ListAuditLogs(query AuditQuery) ([]types.AuditLog, int64, error)
 }
 
-// NewAuditHandler creates an AuditHandler backed by the given repository.
-func NewAuditHandler(repo AuditRepository) *AuditHandler {
+type AuditHandler struct {
+	repo AuditChainRepository
+}
+
+func NewAuditHandler(repo AuditChainRepository) *AuditHandler {
 	return &AuditHandler{repo: repo}
 }
 
-// HandleList responds to GET /api/admin/logs.
-// It parses query parameters for filtering and pagination, delegates to the
-// repository, and returns a PaginatedResponse.
 func (h *AuditHandler) HandleList(w http.ResponseWriter, r *http.Request) {
 	if !adminOnly(w, r) {
 		return
@@ -58,7 +52,6 @@ func (h *AuditHandler) HandleList(w http.ResponseWriter, r *http.Request) {
 		Target: q.Get("target"),
 	}
 
-	// Parse since / until as RFC3339.
 	if s := q.Get("since"); s != "" {
 		t, err := time.Parse(time.RFC3339, s)
 		if err != nil {
@@ -76,7 +69,6 @@ func (h *AuditHandler) HandleList(w http.ResponseWriter, r *http.Request) {
 		query.Until = &t
 	}
 
-	// Parse limit (default 100, max 500).
 	query.Limit = 100
 	if ls := q.Get("limit"); ls != "" {
 		n, err := strconv.Atoi(ls)
@@ -90,7 +82,6 @@ func (h *AuditHandler) HandleList(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Parse offset (default 0).
 	if os := q.Get("offset"); os != "" {
 		n, err := strconv.Atoi(os)
 		if err != nil || n < 0 {
@@ -106,10 +97,9 @@ func (h *AuditHandler) HandleList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Transform audit logs to frontend format.
-	logs := make([]map[string]interface{}, len(results))
+	data := make([]interface{}, len(results))
 	for i, v := range results {
-		logs[i] = map[string]interface{}{
+		data[i] = map[string]interface{}{
 			"id":        v.ID,
 			"timestamp": v.CreatedAt.Format(time.RFC3339),
 			"actor":     v.Actor,
@@ -119,16 +109,92 @@ func (h *AuditHandler) HandleList(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	WriteJSON(w, http.StatusOK, map[string]interface{}{
-		"logs":   logs,
-		"total":  total,
-		"limit":  query.Limit,
-		"offset": query.Offset,
+	WriteJSON(w, http.StatusOK, types.PaginatedResponse{
+		Data:   data,
+		Total:  int(total),
+		Limit:  query.Limit,
+		Offset: query.Offset,
 	})
 }
 
-// adminOnly checks that the request context holds admin privileges via IsAdminFunc.
-// On failure it writes a 403 JSON error and returns false.
+func (h *AuditHandler) HandleVerify(w http.ResponseWriter, r *http.Request) {
+	if !adminOnly(w, r) {
+		return
+	}
+
+	q := r.URL.Query()
+
+	query := AuditQuery{
+		Limit: 10000,
+	}
+
+	if s := q.Get("since"); s != "" {
+		t, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			WriteError(w, api_error.ErrValidation("invalid since date format, expected RFC3339"))
+			return
+		}
+		query.Since = &t
+	}
+	if s := q.Get("until"); s != "" {
+		t, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			WriteError(w, api_error.ErrValidation("invalid until date format, expected RFC3339"))
+			return
+		}
+		query.Until = &t
+	}
+
+	results, _, err := h.repo.ListAuditLogs(query)
+	if err != nil {
+		WriteError(w, api_error.ErrInternalServer("failed to retrieve audit logs for verification"))
+		return
+	}
+
+	result := audit.VerifyChain(results)
+
+	WriteJSON(w, http.StatusOK, result)
+}
+
+func (h *AuditHandler) HandleExport(w http.ResponseWriter, r *http.Request) {
+	if !adminOnly(w, r) {
+		return
+	}
+
+	q := r.URL.Query()
+
+	query := AuditQuery{
+		Limit: 10000,
+	}
+
+	if s := q.Get("since"); s != "" {
+		t, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			WriteError(w, api_error.ErrValidation("invalid since date format, expected RFC3339"))
+			return
+		}
+		query.Since = &t
+	}
+	if s := q.Get("until"); s != "" {
+		t, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			WriteError(w, api_error.ErrValidation("invalid until date format, expected RFC3339"))
+			return
+		}
+		query.Until = &t
+	}
+
+	results, _, err := h.repo.ListAuditLogs(query)
+	if err != nil {
+		WriteError(w, api_error.ErrInternalServer("failed to retrieve audit logs for export"))
+		return
+	}
+
+	export := audit.ExportAuditLogs(results)
+
+	WriteJSON(w, http.StatusOK, export)
+}
+
 func adminOnly(w http.ResponseWriter, r *http.Request) bool {
 	if !IsAdminFunc(r.Context()) {
 		WriteError(w, api_error.ErrForbidden("Admin access required"))

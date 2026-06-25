@@ -2,46 +2,175 @@ package middleware
 
 import (
 	"bytes"
-	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
-// RedactionMiddleware wraps HTTP handlers to scan response bodies for secrets
-// and replace any detected secrets with [REDACTED:<pattern_name>] markers.
-// It supports both regular (JSON) responses and SSE (text/event-stream) streaming
-// responses, processing SSE events individually to avoid buffering the entire stream.
+const (
+	DefaultRollingBufferSize = 4096
+)
+
+type RollingBuffer struct {
+	data []byte
+	size int
+}
+
+func NewRollingBuffer(size int) *RollingBuffer {
+	if size <= 0 {
+		size = DefaultRollingBufferSize
+	}
+	return &RollingBuffer{
+		data: make([]byte, 0, size),
+		size: size,
+	}
+}
+
+func (rb *RollingBuffer) Add(chunk []byte) {
+	if len(chunk) == 0 {
+		return
+	}
+	rb.data = append(rb.data, chunk...)
+	rb.trim()
+}
+
+func (rb *RollingBuffer) Size() int {
+	return len(rb.data)
+}
+
+func (rb *RollingBuffer) Bytes() []byte {
+	return rb.data
+}
+
+func (rb *RollingBuffer) Scan(detector *SecretDetector) []Finding {
+	if len(rb.data) == 0 {
+		return nil
+	}
+	return detector.Scan(rb.data)
+}
+
+func (rb *RollingBuffer) Reset() {
+	rb.data = rb.data[:0]
+}
+
+func (rb *RollingBuffer) trim() {
+	if len(rb.data) <= rb.size {
+		return
+	}
+	excess := len(rb.data) - rb.size
+	cut := excess
+	for cut < len(rb.data) {
+		_, rsize := utf8.DecodeRune(rb.data[cut:])
+		if rsize == 0 {
+			rsize = 1
+		}
+		if cut+rsize > rb.size {
+			break
+		}
+		cut += rsize
+	}
+	if cut > len(rb.data) {
+		cut = len(rb.data)
+	}
+	copy(rb.data, rb.data[cut:])
+	rb.data = rb.data[:len(rb.data)-cut]
+}
+
+func (rb *RollingBuffer) TrimSuffixByte(b byte) {
+	for len(rb.data) > 0 && rb.data[len(rb.data)-1] == b {
+		rb.data = rb.data[:len(rb.data)-1]
+	}
+}
+
+type rollingRedactor struct {
+	detector *SecretDetector
+}
+
+func (rr *rollingRedactor) RedactWithRolling(event, rollingWindow []byte) ([]byte, []byte) {
+	combined := make([]byte, 0, len(rollingWindow)+len(event))
+	combined = append(combined, rollingWindow...)
+	combined = append(combined, event...)
+
+	findings := rr.detector.Scan(combined)
+	if len(findings) == 0 {
+		return event, combined
+	}
+
+	sort.Slice(findings, func(i, j int) bool {
+		return findings[i].StartPos < findings[j].StartPos
+	})
+
+	eventStart := len(rollingWindow)
+	eventEnd := len(combined)
+	eventDataStart := eventStart
+	eventDataEnd := eventEnd
+
+	result := make([]byte, 0, len(event))
+	pos := eventDataStart
+
+	for _, f := range findings {
+		fStart := f.StartPos
+		fEnd := f.EndPos
+
+		if fEnd <= eventDataStart {
+			continue
+		}
+		if fStart >= eventDataEnd {
+			continue
+		}
+		if fStart < eventDataStart {
+			fStart = eventDataStart
+		}
+		if fEnd > eventDataEnd {
+			fEnd = eventDataEnd
+		}
+		if fStart >= fEnd || fEnd <= pos {
+			continue
+		}
+		if fStart < pos {
+			fStart = pos
+		}
+		if fStart >= fEnd {
+			continue
+		}
+
+		result = append(result, combined[pos:fStart]...)
+		result = append(result, []byte("[REDACTED:"+f.Pattern+"]")...)
+		pos = fEnd
+	}
+
+	if pos < eventDataEnd {
+		result = append(result, combined[pos:eventDataEnd]...)
+	}
+
+	remaining := combined[eventDataEnd:]
+	return result, remaining
+}
+
 type RedactionMiddleware struct {
 	detector *SecretDetector
 }
 
-// NewRedactionMiddleware creates a RedactionMiddleware with a fresh
-// SecretDetector pre-loaded with all 26 detection patterns.
 func NewRedactionMiddleware() *RedactionMiddleware {
 	return &RedactionMiddleware{
 		detector: NewSecretDetector(),
 	}
 }
 
-// redactResponseWriter wraps http.ResponseWriter to intercept the response body.
-// For non-SSE responses, it buffers the entire body, then redacts it after the
-// handler returns. For SSE responses, it processes events individually as they
-// arrive, redacting and flushing each complete event immediately.
 type redactResponseWriter struct {
 	http.ResponseWriter
 	buf             *bytes.Buffer
 	status          int
-	wroteHeader     bool // handler called WriteHeader (or implicit via Write)
-	forwardedHeader bool // real ResponseWriter has received the status line
+	wroteHeader     bool
+	forwardedHeader bool
 	isSSE           bool
 	detector        *SecretDetector
+	rollingBuffer   *RollingBuffer
+	rollingWindow   []byte
 }
 
-// WriteHeader captures the status code. For SSE responses, it forwards
-// the status line to the real ResponseWriter immediately (streaming).
-// For non-SSE responses, the status is held until the body has been
-// redacted and is ready to be sent.
 func (w *redactResponseWriter) WriteHeader(status int) {
 	w.status = status
 	w.wroteHeader = true
@@ -54,9 +183,6 @@ func (w *redactResponseWriter) WriteHeader(status int) {
 	}
 }
 
-// Write intercepts writes to the response. For SSE streams, data is buffered
-// until a complete event (terminated by \n\n) is available, then redacted and
-// flushed. For non-SSE responses, data is accumulated until the handler returns.
 func (w *redactResponseWriter) Write(b []byte) (int, error) {
 	if !w.wroteHeader {
 		ct := w.ResponseWriter.Header().Get("Content-Type")
@@ -80,25 +206,23 @@ func (w *redactResponseWriter) Write(b []byte) (int, error) {
 	return n, nil
 }
 
-// processSSEEvents scans the internal buffer for complete SSE events
-// (delimited by double-newline \n\n), redacts each event, writes it to
-// the real ResponseWriter, and flushes. Partial events remain in the buffer.
 func (w *redactResponseWriter) processSSEEvents() {
+	rr := &rollingRedactor{detector: w.detector}
 	for {
 		data := w.buf.Bytes()
 		idx := bytes.Index(data, []byte("\n\n"))
 		if idx == -1 {
 			return
 		}
-		// Extract one complete event including the \n\n delimiter.
 		end := idx + 2
 		event := make([]byte, end)
 		copy(event, data[:end])
 
-		// Advance the buffer past this event (discard processed bytes).
 		w.buf.Next(end)
 
-		redacted := w.detector.Redact(event)
+		redacted, newWindow := rr.RedactWithRolling(event, w.rollingWindow)
+		w.rollingWindow = newWindow
+
 		w.ResponseWriter.Write(redacted)
 		if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
 			flusher.Flush()
@@ -106,22 +230,26 @@ func (w *redactResponseWriter) processSSEEvents() {
 	}
 }
 
-// flushRemaining redacts and writes any partial content left in the buffer.
-// Called after the handler returns in SSE mode to flush trailing data that
-// doesn't end with \n\n.
 func (w *redactResponseWriter) flushRemaining() {
 	if w.buf.Len() == 0 {
 		return
 	}
-	redacted := w.detector.Redact(w.buf.Bytes())
-	w.ResponseWriter.Write(redacted)
+	remaining := w.buf.Bytes()
+	if len(w.rollingWindow) > 0 {
+		combined := make([]byte, 0, len(w.rollingWindow)+len(remaining))
+		combined = append(combined, w.rollingWindow...)
+		combined = append(combined, remaining...)
+		redacted := w.detector.Redact(combined)
+		w.ResponseWriter.Write(redacted)
+	} else {
+		redacted := w.detector.Redact(remaining)
+		w.ResponseWriter.Write(redacted)
+	}
 	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
 		flusher.Flush()
 	}
 }
 
-// forwardStatus sends the captured status code to the real ResponseWriter
-// if it hasn't been forwarded yet.
 func (w *redactResponseWriter) forwardStatus() {
 	if !w.forwardedHeader {
 		w.ResponseWriter.WriteHeader(w.status)
@@ -129,43 +257,32 @@ func (w *redactResponseWriter) forwardStatus() {
 	}
 }
 
-// RedactResponses is the middleware entry point. It wraps the next handler
-// with response body redaction:
-//
-//   - 3xx redirects pass through without buffering or redaction.
-//   - SSE (text/event-stream) responses are processed event-by-event:
-//     each event is redacted and flushed immediately.
-//   - All other responses are fully buffered, redacted, and sent with an
-//     updated Content-Length header.
-//   - Responses with no detected secrets are passed through unchanged.
 func (r *RedactionMiddleware) RedactResponses(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		wrapper := &redactResponseWriter{
 			ResponseWriter: w,
-			buf:            &bytes.Buffer{},
-			status:         http.StatusOK,
-			detector:       r.detector,
+			buf:             &bytes.Buffer{},
+			status:          http.StatusOK,
+			detector:        r.detector,
+			rollingBuffer:   NewRollingBuffer(DefaultRollingBufferSize),
+			rollingWindow:   make([]byte, 0, DefaultRollingBufferSize),
 		}
 
 		next.ServeHTTP(wrapper, req)
 
-		// 3xx redirects — pass through, no body redaction needed.
 		if wrapper.status >= 300 && wrapper.status < 400 {
 			wrapper.forwardStatus()
-			// Write any buffered body (e.g., redirect page) as-is.
 			if wrapper.buf.Len() > 0 {
 				w.Write(wrapper.buf.Bytes())
 			}
 			return
 		}
 
-		// SSE — remaining partial event already flushed; just flush any leftover.
 		if wrapper.isSSE {
 			wrapper.flushRemaining()
 			return
 		}
 
-		// Non-SSE response: empty body → forward status only.
 		if wrapper.buf.Len() == 0 {
 			wrapper.forwardStatus()
 			return
@@ -176,11 +293,7 @@ func (r *RedactionMiddleware) RedactResponses(next http.Handler) http.Handler {
 		hadSecrets := !bytes.Equal(body, redacted)
 
 		if hadSecrets {
-			// Update to the redacted length.
 			w.Header().Set("Content-Length", strconv.Itoa(len(redacted)))
-			// Count the number of redacted findings for logging.
-			count := bytes.Count(redacted, []byte("[REDACTED:"))
-			fmt.Printf("response redacted %d findings\n", count)
 		}
 
 		wrapper.forwardStatus()

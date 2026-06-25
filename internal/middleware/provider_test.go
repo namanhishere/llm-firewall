@@ -43,8 +43,18 @@ func newTestProvider(name, baseURL string, priority int, enabled bool, models ma
 }
 
 // newTestRouter creates a ProviderRouter with short TTLs for fast tests.
+// SSRF egress checks are disabled by default for test mock servers.
 func newTestRouter(providers []*types.Provider) *ProviderRouter {
-	r := NewProviderRouter(providers)
+	r := NewProviderRouter(providers, false)
+	r.healthTTL = 100 * time.Millisecond
+	r.circuitTTL = 200 * time.Millisecond
+	return r
+}
+
+// newTestRouterWithEgress creates a ProviderRouter with SSRF egress checks enabled.
+// Use this only for SSRF validation tests.
+func newTestRouterWithEgress(providers []*types.Provider) *ProviderRouter {
+	r := NewProviderRouter(providers, true)
 	r.healthTTL = 100 * time.Millisecond
 	r.circuitTTL = 200 * time.Millisecond
 	return r
@@ -1046,7 +1056,7 @@ func TestProviderState_String(t *testing.T) {
 // ============================================================================
 
 func TestProviderRouter_EmptyProviders(t *testing.T) {
-	router := NewProviderRouter(nil)
+	router := NewProviderRouter(nil, false)
 	if len(router.providers) != 0 {
 		t.Fatal("expected empty providers")
 	}
@@ -1080,7 +1090,7 @@ func TestProviderRouter_ModelMappedToMultipleProviders_PriorityWins(t *testing.T
 
 	p1 := newTestProvider("secondary", ts1.URL, 3, true,
 		map[string]string{"dupe": "dupe"})
-	p2 := newTestProvider("primary", ts2.URL, 1, true, // lower priority = higher precedence
+	p2 := newTestProvider("primary", ts2.URL, 1, true,
 		map[string]string{"dupe": "dupe"})
 
 	router := newTestRouter([]*types.Provider{p1, p2})
@@ -1090,6 +1100,94 @@ func TestProviderRouter_ModelMappedToMultipleProviders_PriorityWins(t *testing.T
 		t.Fatalf("Route() error = %v", err)
 	}
  	if got.Name != "primary" {
- 		t.Fatalf("Route() = %s, want primary (lowest fallback_priority)", got.Name)
- 	}
- }
+  		t.Fatalf("Route() = %s, want primary (lowest fallback_priority)", got.Name)
+  	}
+}
+
+// ============================================================================
+// EgressTransport SSRF tests
+// ============================================================================
+
+func TestProviderRouter_UsesEgressTransport(t *testing.T) {
+	ts := newMockServer(200, "", nil)
+	defer ts.Close()
+
+	p := newTestProvider("egress-test", ts.URL, 1, true, nil)
+	router := newTestRouterWithEgress([]*types.Provider{p})
+
+	if router.egressTP == nil {
+		t.Fatal("ProviderRouter should have egressTP set")
+	}
+	if router.httpClient == nil {
+		t.Fatal("ProviderRouter should have httpClient set")
+	}
+	if router.httpClient.Transport == nil {
+		t.Fatal("httpClient should have Transport set to egressTP")
+	}
+}
+
+func TestProviderRouter_HealthCheckBlocksPrivateIPs(t *testing.T) {
+	p := newTestProvider("ssrf-test", "http://127.0.0.1:9999", 1, true, nil)
+	router := newTestRouterWithEgress([]*types.Provider{p})
+	router.healthTTL = 0
+
+	err := router.HealthCheck(p)
+	if err == nil {
+		t.Fatal("HealthCheck should fail for private IP 127.0.0.1")
+	}
+}
+
+func TestProviderRouter_HealthCheckBlocksLocalhost(t *testing.T) {
+	p := newTestProvider("localhost-test", "http://localhost:9999", 1, true, nil)
+	router := newTestRouterWithEgress([]*types.Provider{p})
+	router.healthTTL = 0
+
+	err := router.HealthCheck(p)
+	if err == nil {
+		t.Fatal("HealthCheck should fail for localhost")
+	}
+}
+
+func TestProviderRouter_HealthCheckBlocksPrivateRange(t *testing.T) {
+	p := newTestProvider("private-test", "http://192.168.1.1:9999", 1, true, nil)
+	router := newTestRouterWithEgress([]*types.Provider{p})
+	router.healthTTL = 0
+
+	err := router.HealthCheck(p)
+	if err == nil {
+		t.Fatal("HealthCheck should fail for 192.168.x.x private range")
+	}
+}
+
+func TestProviderRouter_HealthCheckBlocks10PrivateRange(t *testing.T) {
+	p := newTestProvider("10-private-test", "http://10.0.0.1:9999", 1, true, nil)
+	router := newTestRouterWithEgress([]*types.Provider{p})
+	router.healthTTL = 0
+
+	err := router.HealthCheck(p)
+	if err == nil {
+		t.Fatal("HealthCheck should fail for 10.x.x.x private range")
+	}
+}
+
+func TestProviderRouter_HealthCheckBlocksMetadataEndpoint(t *testing.T) {
+	p := newTestProvider("metadata-test", "http://169.254.169.254/latest/meta-data/", 1, true, nil)
+	router := newTestRouterWithEgress([]*types.Provider{p})
+	router.healthTTL = 0
+
+	err := router.HealthCheck(p)
+	if err == nil {
+		t.Fatal("HealthCheck should fail for AWS metadata endpoint")
+	}
+}
+
+func TestProviderRouter_HealthCheckBlocksDotLocal(t *testing.T) {
+	p := newTestProvider("dotlocal-test", "http://printer.local/", 1, true, nil)
+	router := newTestRouterWithEgress([]*types.Provider{p})
+	router.healthTTL = 0
+
+	err := router.HealthCheck(p)
+	if err == nil {
+		t.Fatal("HealthCheck should fail for .local mDNS hostname")
+	}
+}

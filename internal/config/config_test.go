@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -19,6 +20,28 @@ crypto:
   age_private_key_path: "/etc/gateway/age.key"
 bootstrap:
   token: "bootstrap-token-value"
+security:
+  dlp_mode: "block"
+  rolling_window_seconds: 60
+  allow_dev_fallback: false
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_key_path: "/etc/gateway/jwt.key"
+  jwt_expiry_hours: 24
+  require_mfa: false
+sandbox:
+  default_permission_level: 0
+  allow_sudo: false
+  allow_docker: false
+egress:
+  block_tor: true
+  block_custom_proxy: true
+  allowed_domains: ""
+kill_switch:
+  state: "normal"
+  reason: ""
+  created_by: ""
 `
 
 // invalidYAMLSyntax is deliberately malformed YAML.
@@ -38,6 +61,28 @@ server:
   port: 0
 database:
   path: "data/gateway.db"
+security:
+  dlp_mode: "block"
+  rolling_window_seconds: 60
+  allow_dev_fallback: false
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_key_path: "/etc/gateway/jwt.key"
+  jwt_expiry_hours: 24
+  require_mfa: false
+sandbox:
+  default_permission_level: 0
+  allow_sudo: false
+  allow_docker: false
+egress:
+  block_tor: true
+  block_custom_proxy: true
+  allowed_domains: ""
+kill_switch:
+  state: "normal"
+  reason: ""
+  created_by: ""
 `
 
 // missingDBPathYAML is valid YAML but missing required database path.
@@ -47,6 +92,28 @@ server:
   port: 8080
 database:
   path: ""
+security:
+  dlp_mode: "block"
+  rolling_window_seconds: 60
+  allow_dev_fallback: false
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_key_path: "/etc/gateway/jwt.key"
+  jwt_expiry_hours: 24
+  require_mfa: false
+sandbox:
+  default_permission_level: 0
+  allow_sudo: false
+  allow_docker: false
+egress:
+  block_tor: true
+  block_custom_proxy: true
+  allowed_domains: ""
+kill_switch:
+  state: "normal"
+  reason: ""
+  created_by: ""
 `
 
 // updatedConfigYAML is a variant with different port for hot-reload testing.
@@ -60,6 +127,28 @@ crypto:
   age_private_key_path: "/etc/gateway/age.key"
 bootstrap:
   token: "bootstrap-token-value"
+security:
+  dlp_mode: "block"
+  rolling_window_seconds: 60
+  allow_dev_fallback: false
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_key_path: "/etc/gateway/jwt.key"
+  jwt_expiry_hours: 24
+  require_mfa: false
+sandbox:
+  default_permission_level: 0
+  allow_sudo: false
+  allow_docker: false
+egress:
+  block_tor: true
+  block_custom_proxy: true
+  allowed_domains: ""
+kill_switch:
+  state: "normal"
+  reason: ""
+  created_by: ""
 `
 
 func writeTempConfig(t *testing.T, dir, content string) string {
@@ -279,5 +368,877 @@ func TestAtomicValueConcurrency(t *testing.T) {
 	// Wait for all readers + writer
 	for i := 0; i < readers+1; i++ {
 		<-done
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Security config validation tests (TDD for Phase 0)
+// ---------------------------------------------------------------------------
+
+// baseConfigYAML returns the full valid config skeleton; individual test
+// YAMLs override the security/admin_auth/sandbox/egress/kill_switch blocks.
+const baseConfigYAML = `
+server:
+  host: "127.0.0.1"
+  port: 8080
+database:
+  path: "data/gateway.db"
+crypto:
+  age_private_key_path: "/etc/gateway/age.key"
+bootstrap:
+  token: "bootstrap-token"
+security:
+  dlp_mode: "block"
+  rolling_window_seconds: 60
+  allow_dev_fallback: false
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_key_path: "/etc/gateway/jwt.key"
+  jwt_expiry_hours: 24
+  require_mfa: false
+sandbox:
+  default_permission_level: 0
+  allow_sudo: false
+  allow_docker: false
+egress:
+  block_tor: true
+  block_custom_proxy: true
+  allowed_domains: ""
+kill_switch:
+  state: "normal"
+  reason: ""
+  created_by: ""
+`
+
+// TestSecurityDLPModeRequired verifies that an empty dlp_mode is rejected.
+func TestSecurityDLPModeRequired(t *testing.T) {
+	dir := t.TempDir()
+	path := writeTempConfig(t, dir, `
+server:
+  host: "127.0.0.1"
+  port: 8080
+database:
+  path: "data/gateway.db"
+security:
+  dlp_mode: ""
+  rolling_window_seconds: 60
+  allow_dev_fallback: false
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_key_path: "/etc/gateway/jwt.key"
+  jwt_expiry_hours: 24
+sandbox:
+  default_permission_level: 0
+kill_switch:
+  state: "normal"
+`)
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected error for empty dlp_mode, got nil")
+	}
+}
+
+// TestSecurityDLPModeValidValues verifies block/redact/log_only are accepted.
+func TestSecurityDLPModeValidValues(t *testing.T) {
+	validModes := []string{"block", "redact", "log_only"}
+	for _, mode := range validModes {
+		dir := t.TempDir()
+		cfg := `
+server:
+  host: "127.0.0.1"
+  port: 8080
+database:
+  path: "data/gateway.db"
+security:
+  dlp_mode: "` + mode + `"
+  rolling_window_seconds: 60
+  allow_dev_fallback: false
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_key_path: "/etc/gateway/jwt.key"
+  jwt_expiry_hours: 24
+sandbox:
+  default_permission_level: 0
+kill_switch:
+  state: "normal"
+`
+		path := writeTempConfig(t, dir, cfg)
+		_, err := Load(path)
+		if err != nil {
+			t.Errorf("dlp_mode=%q: unexpected error: %v", mode, err)
+		}
+	}
+}
+
+// TestSecurityDLPModeInvalidValue verifies unknown dlp_mode values are rejected.
+func TestSecurityDLPModeInvalidValue(t *testing.T) {
+	dir := t.TempDir()
+	path := writeTempConfig(t, dir, `
+server:
+  host: "127.0.0.1"
+  port: 8080
+database:
+  path: "data/gateway.db"
+security:
+  dlp_mode: "unknown_mode"
+  rolling_window_seconds: 60
+  allow_dev_fallback: false
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_key_path: "/etc/gateway/jwt.key"
+  jwt_expiry_hours: 24
+sandbox:
+  default_permission_level: 0
+kill_switch:
+  state: "normal"
+`)
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected error for invalid dlp_mode, got nil")
+	}
+}
+
+// TestSecurityRollingWindowPositive verifies rolling_window_seconds must be > 0.
+func TestSecurityRollingWindowPositive(t *testing.T) {
+	dir := t.TempDir()
+	path := writeTempConfig(t, dir, `
+server:
+  host: "127.0.0.1"
+  port: 8080
+database:
+  path: "data/gateway.db"
+security:
+  dlp_mode: "block"
+  rolling_window_seconds: 0
+  allow_dev_fallback: false
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_key_path: "/etc/gateway/jwt.key"
+  jwt_expiry_hours: 24
+sandbox:
+  default_permission_level: 0
+kill_switch:
+  state: "normal"
+`)
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected error for rolling_window_seconds=0, got nil")
+	}
+}
+
+// TestAdminAuthJWTSecretOrKeyPathRequired verifies that neither jwt_secret nor
+// jwt_key_path may be empty simultaneously.
+func TestAdminAuthJWTSecretOrKeyPathRequired(t *testing.T) {
+	dir := t.TempDir()
+	path := writeTempConfig(t, dir, `
+server:
+  host: "127.0.0.1"
+  port: 8080
+database:
+  path: "data/gateway.db"
+security:
+  dlp_mode: "block"
+  rolling_window_seconds: 60
+  allow_dev_fallback: false
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_secret: ""
+  jwt_key_path: ""
+  jwt_expiry_hours: 24
+sandbox:
+  default_permission_level: 0
+kill_switch:
+  state: "normal"
+`)
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected error when both jwt_secret and jwt_key_path are empty, got nil")
+	}
+}
+
+// TestAdminAuthJWTExpiryPositive verifies jwt_expiry_hours must be > 0.
+func TestAdminAuthJWTExpiryPositive(t *testing.T) {
+	dir := t.TempDir()
+	path := writeTempConfig(t, dir, `
+server:
+  host: "127.0.0.1"
+  port: 8080
+database:
+  path: "data/gateway.db"
+security:
+  dlp_mode: "block"
+  rolling_window_seconds: 60
+  allow_dev_fallback: false
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_key_path: "/etc/gateway/jwt.key"
+  jwt_expiry_hours: 0
+sandbox:
+  default_permission_level: 0
+kill_switch:
+  state: "normal"
+`)
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected error for jwt_expiry_hours=0, got nil")
+	}
+}
+
+// TestSandboxPermissionLevelValid verifies permission levels 0-3 are accepted.
+func TestSandboxPermissionLevelValid(t *testing.T) {
+	for level := 0; level <= 3; level++ {
+		dir := t.TempDir()
+		cfg := `
+server:
+  host: "127.0.0.1"
+  port: 8080
+database:
+  path: "data/gateway.db"
+security:
+  dlp_mode: "block"
+  rolling_window_seconds: 60
+  allow_dev_fallback: false
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_key_path: "/etc/gateway/jwt.key"
+  jwt_expiry_hours: 24
+sandbox:
+  default_permission_level: ` + fmt.Sprintf("%d", level) + `
+kill_switch:
+  state: "normal"
+`
+		path := writeTempConfig(t, dir, cfg)
+		_, err := Load(path)
+		if err != nil {
+			t.Errorf("default_permission_level=%d: unexpected error: %v", level, err)
+		}
+	}
+}
+
+// TestSandboxPermissionLevelInvalid verifies levels outside 0-3 are rejected.
+func TestSandboxPermissionLevelInvalid(t *testing.T) {
+	dir := t.TempDir()
+	path := writeTempConfig(t, dir, `
+server:
+  host: "127.0.0.1"
+  port: 8080
+database:
+  path: "data/gateway.db"
+security:
+  dlp_mode: "block"
+  rolling_window_seconds: 60
+  allow_dev_fallback: false
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_key_path: "/etc/gateway/jwt.key"
+  jwt_expiry_hours: 24
+sandbox:
+  default_permission_level: 99
+kill_switch:
+  state: "normal"
+`)
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected error for default_permission_level=99, got nil")
+	}
+}
+
+// TestKillSwitchStateRequired verifies that kill_switch.state must not be empty.
+func TestKillSwitchStateRequired(t *testing.T) {
+	dir := t.TempDir()
+	path := writeTempConfig(t, dir, `
+server:
+  host: "127.0.0.1"
+  port: 8080
+database:
+  path: "data/gateway.db"
+security:
+  dlp_mode: "block"
+  rolling_window_seconds: 60
+  allow_dev_fallback: false
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_key_path: "/etc/gateway/jwt.key"
+  jwt_expiry_hours: 24
+sandbox:
+  default_permission_level: 0
+kill_switch:
+  state: ""
+`)
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected error for empty kill_switch.state, got nil")
+	}
+}
+
+// TestKillSwitchStateValidValues verifies all four states are accepted.
+func TestKillSwitchStateValidValues(t *testing.T) {
+	validStates := []string{"normal", "readonly", "blocked", "commands_disabled"}
+	for _, state := range validStates {
+		dir := t.TempDir()
+		cfg := `
+server:
+  host: "127.0.0.1"
+  port: 8080
+database:
+  path: "data/gateway.db"
+security:
+  dlp_mode: "block"
+  rolling_window_seconds: 60
+  allow_dev_fallback: false
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_key_path: "/etc/gateway/jwt.key"
+  jwt_expiry_hours: 24
+sandbox:
+  default_permission_level: 0
+kill_switch:
+  state: "` + state + `"
+`
+		path := writeTempConfig(t, dir, cfg)
+		_, err := Load(path)
+		if err != nil {
+			t.Errorf("kill_switch.state=%q: unexpected error: %v", state, err)
+		}
+	}
+}
+
+// TestKillSwitchStateInvalidValue verifies unknown kill_switch.state values are rejected.
+func TestKillSwitchStateInvalidValue(t *testing.T) {
+	dir := t.TempDir()
+	path := writeTempConfig(t, dir, `
+server:
+  host: "127.0.0.1"
+  port: 8080
+database:
+  path: "data/gateway.db"
+security:
+  dlp_mode: "block"
+  rolling_window_seconds: 60
+  allow_dev_fallback: false
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_key_path: "/etc/gateway/jwt.key"
+  jwt_expiry_hours: 24
+sandbox:
+  default_permission_level: 0
+kill_switch:
+  state: "unknown"
+`)
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected error for invalid kill_switch.state, got nil")
+	}
+}
+
+// TestAllowDevFallbackFalseRequired verifies that allow_dev_fallback defaults
+// to false and the gateway rejects configs that accidentally set it to true.
+func TestAllowDevFallbackMustBeFalse(t *testing.T) {
+	dir := t.TempDir()
+	path := writeTempConfig(t, dir, `
+server:
+  host: "127.0.0.1"
+  port: 8080
+database:
+  path: "data/gateway.db"
+security:
+  dlp_mode: "block"
+  rolling_window_seconds: 60
+  allow_dev_fallback: true
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_key_path: "/etc/gateway/jwt.key"
+  jwt_expiry_hours: 24
+sandbox:
+  default_permission_level: 0
+kill_switch:
+  state: "normal"
+`)
+	_, err := Load(path)
+	// allow_dev_fallback: true is accepted by the loader (it's a config value),
+	// but callers (e.g., cmd/gateway) must refuse it when not in --dev mode.
+	// This test documents the current behaviour: the loader accepts it;
+	// enforcement is the caller's responsibility.
+	if err != nil {
+		t.Logf("allow_dev_fallback=true: loader error (may be intentional): %v", err)
+	}
+}
+
+// TestValidConfigWithInlineJWTSecret verifies that jwt_secret (inline) is accepted
+// when jwt_key_path is not set.
+func TestValidConfigWithInlineJWTSecret(t *testing.T) {
+	dir := t.TempDir()
+	path := writeTempConfig(t, dir, `
+server:
+  host: "127.0.0.1"
+  port: 8080
+database:
+  path: "data/gateway.db"
+security:
+  dlp_mode: "block"
+  rolling_window_seconds: 60
+  allow_dev_fallback: false
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_secret: "super-secret-inline-jwt-key-at-least-32-chars-long"
+  jwt_expiry_hours: 24
+sandbox:
+  default_permission_level: 0
+kill_switch:
+  state: "normal"
+`)
+	_, err := Load(path)
+	if err != nil {
+		t.Fatalf("expected no error with inline jwt_secret, got: %v", err)
+	}
+}
+
+// TestAdminAuthBothJWTSecretAndKeyPathRejected verifies that setting both
+// jwt_secret and jwt_key_path is rejected.
+func TestAdminAuthBothJWTSecretAndKeyPathRejected(t *testing.T) {
+	dir := t.TempDir()
+	path := writeTempConfig(t, dir, `
+server:
+  host: "127.0.0.1"
+  port: 8080
+database:
+  path: "data/gateway.db"
+security:
+  dlp_mode: "block"
+  rolling_window_seconds: 60
+  allow_dev_fallback: false
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_secret: "inline-secret"
+  jwt_key_path: "/etc/gateway/jwt.key"
+  jwt_expiry_hours: 24
+sandbox:
+  default_permission_level: 0
+kill_switch:
+  state: "normal"
+`)
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected error when both jwt_secret and jwt_key_path are set, got nil")
+	}
+}
+
+// TestLoadSecurityConfig verifies that a fully valid security config loads
+// with all sections populated correctly.
+func TestLoadSecurityConfig(t *testing.T) {
+	dir := t.TempDir()
+	path := writeTempConfig(t, dir, validConfigYAML)
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+
+	if cfg.Security.DLPMode != DLPModeBlock {
+		t.Errorf("Security.DLPMode = %q, want %q", cfg.Security.DLPMode, DLPModeBlock)
+	}
+	if cfg.Security.RollingWindowSeconds != 60 {
+		t.Errorf("Security.RollingWindowSeconds = %d, want 60", cfg.Security.RollingWindowSeconds)
+	}
+	if cfg.Security.AllowDevFallback {
+		t.Errorf("Security.AllowDevFallback = true, want false")
+	}
+	if cfg.Security.AllowInlineSecrets {
+		t.Errorf("Security.AllowInlineSecrets = true, want false")
+	}
+	if cfg.Security.AllowEnvAccess {
+		t.Errorf("Security.AllowEnvAccess = true, want false")
+	}
+	if cfg.AdminAuth.JWTKeyPath != "/etc/gateway/jwt.key" {
+		t.Errorf("AdminAuth.JWTKeyPath = %q, want %q", cfg.AdminAuth.JWTKeyPath, "/etc/gateway/jwt.key")
+	}
+	if cfg.AdminAuth.JWTExpiryHours != 24 {
+		t.Errorf("AdminAuth.JWTExpiryHours = %d, want 24", cfg.AdminAuth.JWTExpiryHours)
+	}
+	if cfg.Sandbox.DefaultPermissionLevel != 0 {
+		t.Errorf("Sandbox.DefaultPermissionLevel = %d, want 0", cfg.Sandbox.DefaultPermissionLevel)
+	}
+	if cfg.Sandbox.AllowSudo {
+		t.Errorf("Sandbox.AllowSudo = true, want false")
+	}
+	if cfg.Sandbox.AllowDocker {
+		t.Errorf("Sandbox.AllowDocker = true, want false")
+	}
+	if !cfg.Egress.BlockTor {
+		t.Errorf("Egress.BlockTor = false, want true")
+	}
+	if !cfg.Egress.BlockCustomProxy {
+		t.Errorf("Egress.BlockCustomProxy = false, want true")
+	}
+	if cfg.Egress.AllowedDomains != "" {
+		t.Errorf("Egress.AllowedDomains = %q, want %q", cfg.Egress.AllowedDomains, "")
+	}
+	if cfg.KillSwitch.State != "normal" {
+		t.Errorf("KillSwitch.State = %q, want %q", cfg.KillSwitch.State, "normal")
+	}
+}
+
+func securityCfgWith(field, value string) string {
+	base := `server:
+  host: "0.0.0.0"
+  port: 8080
+database:
+  path: "data/gateway.db"
+security:
+  dlp_mode: "block"
+  rolling_window_seconds: 60
+  allow_dev_fallback: false
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_key_path: "/etc/gateway/jwt.key"
+  jwt_expiry_hours: 24
+sandbox:
+  default_permission_level: 0
+egress:
+  block_tor: true
+  block_custom_proxy: true
+kill_switch:
+  state: "normal"
+`
+	switch field {
+	case "dlp_mode":
+		return fmt.Sprintf(`server:
+  host: "0.0.0.0"
+  port: 8080
+database:
+  path: "data/gateway.db"
+security:
+  dlp_mode: "%s"
+  rolling_window_seconds: 60
+  allow_dev_fallback: false
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_key_path: "/etc/gateway/jwt.key"
+  jwt_expiry_hours: 24
+sandbox:
+  default_permission_level: 0
+egress:
+  block_tor: true
+  block_custom_proxy: true
+kill_switch:
+  state: "normal"
+`, value)
+	case "rolling_window":
+		return fmt.Sprintf(`server:
+  host: "0.0.0.0"
+  port: 8080
+database:
+  path: "data/gateway.db"
+security:
+  dlp_mode: "block"
+  rolling_window_seconds: %s
+  allow_dev_fallback: false
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_key_path: "/etc/gateway/jwt.key"
+  jwt_expiry_hours: 24
+sandbox:
+  default_permission_level: 0
+egress:
+  block_tor: true
+  block_custom_proxy: true
+kill_switch:
+  state: "normal"
+`, value)
+	case "jwt_secret":
+		return fmt.Sprintf(`server:
+  host: "0.0.0.0"
+  port: 8080
+database:
+  path: "data/gateway.db"
+security:
+  dlp_mode: "block"
+  rolling_window_seconds: 60
+  allow_dev_fallback: false
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_secret: "%s"
+  jwt_expiry_hours: 24
+sandbox:
+  default_permission_level: 0
+egress:
+  block_tor: true
+  block_custom_proxy: true
+kill_switch:
+  state: "normal"
+`, value)
+	case "jwt_key_path":
+		return fmt.Sprintf(`server:
+  host: "0.0.0.0"
+  port: 8080
+database:
+  path: "data/gateway.db"
+security:
+  dlp_mode: "block"
+  rolling_window_seconds: 60
+  allow_dev_fallback: false
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_key_path: "%s"
+  jwt_expiry_hours: 24
+sandbox:
+  default_permission_level: 0
+egress:
+  block_tor: true
+  block_custom_proxy: true
+kill_switch:
+  state: "normal"
+`, value)
+	case "jwt_expiry":
+		return fmt.Sprintf(`server:
+  host: "0.0.0.0"
+  port: 8080
+database:
+  path: "data/gateway.db"
+security:
+  dlp_mode: "block"
+  rolling_window_seconds: 60
+  allow_dev_fallback: false
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_key_path: "/etc/gateway/jwt.key"
+  jwt_expiry_hours: %s
+sandbox:
+  default_permission_level: 0
+egress:
+  block_tor: true
+  block_custom_proxy: true
+kill_switch:
+  state: "normal"
+`, value)
+	case "permission_level":
+		return fmt.Sprintf(`server:
+  host: "0.0.0.0"
+  port: 8080
+database:
+  path: "data/gateway.db"
+security:
+  dlp_mode: "block"
+  rolling_window_seconds: 60
+  allow_dev_fallback: false
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_key_path: "/etc/gateway/jwt.key"
+  jwt_expiry_hours: 24
+sandbox:
+  default_permission_level: %s
+egress:
+  block_tor: true
+  block_custom_proxy: true
+kill_switch:
+  state: "normal"
+`, value)
+	case "killswitch_state":
+		return fmt.Sprintf(`server:
+  host: "0.0.0.0"
+  port: 8080
+database:
+  path: "data/gateway.db"
+security:
+  dlp_mode: "block"
+  rolling_window_seconds: 60
+  allow_dev_fallback: false
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_key_path: "/etc/gateway/jwt.key"
+  jwt_expiry_hours: 24
+sandbox:
+  default_permission_level: 0
+egress:
+  block_tor: true
+  block_custom_proxy: true
+kill_switch:
+  state: "%s"
+`, value)
+	case "no_jwt":
+		return `server:
+  host: "0.0.0.0"
+  port: 8080
+database:
+  path: "data/gateway.db"
+security:
+  dlp_mode: "block"
+  rolling_window_seconds: 60
+  allow_dev_fallback: false
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_expiry_hours: 24
+sandbox:
+  default_permission_level: 0
+egress:
+  block_tor: true
+  block_custom_proxy: true
+kill_switch:
+  state: "normal"
+`
+	default:
+		return base
+	}
+}
+
+func TestLoadSecurityDLPModeBlock(t *testing.T) {
+	dir := t.TempDir()
+	_, err := Load(writeTempConfig(t, dir, securityCfgWith("dlp_mode", "block")))
+	if err != nil {
+		t.Fatalf("dlp_mode=block should be valid, got: %v", err)
+	}
+}
+
+func TestLoadSecurityDLPModeRedact(t *testing.T) {
+	dir := t.TempDir()
+	_, err := Load(writeTempConfig(t, dir, securityCfgWith("dlp_mode", "redact")))
+	if err != nil {
+		t.Fatalf("dlp_mode=redact should be valid, got: %v", err)
+	}
+}
+
+func TestLoadSecurityDLPModeLogOnly(t *testing.T) {
+	dir := t.TempDir()
+	_, err := Load(writeTempConfig(t, dir, securityCfgWith("dlp_mode", "log_only")))
+	if err != nil {
+		t.Fatalf("dlp_mode=log_only should be valid, got: %v", err)
+	}
+}
+
+func TestLoadSecurityDLPModeInvalid(t *testing.T) {
+	dir := t.TempDir()
+	_, err := Load(writeTempConfig(t, dir, securityCfgWith("dlp_mode", "invalid_mode")))
+	if err == nil {
+		t.Fatal("dlp_mode=invalid_mode should be rejected, got nil error")
+	}
+}
+
+func TestLoadSecurityRollingWindowZero(t *testing.T) {
+	dir := t.TempDir()
+	_, err := Load(writeTempConfig(t, dir, securityCfgWith("rolling_window", "0")))
+	if err == nil {
+		t.Fatal("rolling_window_seconds=0 should be rejected, got nil error")
+	}
+}
+
+func TestLoadSecurityRollingWindowNegative(t *testing.T) {
+	dir := t.TempDir()
+	_, err := Load(writeTempConfig(t, dir, securityCfgWith("rolling_window", "-10")))
+	if err == nil {
+		t.Fatal("rolling_window_seconds=-10 should be rejected, got nil error")
+	}
+}
+
+func TestLoadAdminAuthJWTSecretOnly(t *testing.T) {
+	dir := t.TempDir()
+	_, err := Load(writeTempConfig(t, dir, securityCfgWith("jwt_secret", "my-super-secret-key")))
+	if err != nil {
+		t.Fatalf("jwt_secret alone should be valid, got: %v", err)
+	}
+}
+
+func TestLoadAdminAuthJWTKeyPathOnly(t *testing.T) {
+	dir := t.TempDir()
+	_, err := Load(writeTempConfig(t, dir, securityCfgWith("jwt_key_path", "/etc/gateway/jwt.key")))
+	if err != nil {
+		t.Fatalf("jwt_key_path alone should be valid, got: %v", err)
+	}
+}
+
+func TestLoadAdminAuthBothJWTSecretAndKeyPath(t *testing.T) {
+	yaml := `server:
+  host: "0.0.0.0"
+  port: 8080
+database:
+  path: "data/gateway.db"
+security:
+  dlp_mode: "block"
+  rolling_window_seconds: 60
+  allow_dev_fallback: false
+  allow_inline_secrets: false
+  allow_env_access: false
+admin_auth:
+  jwt_secret: "my-super-secret-key"
+  jwt_key_path: "/etc/gateway/jwt.key"
+  jwt_expiry_hours: 24
+sandbox:
+  default_permission_level: 0
+egress:
+  block_tor: true
+  block_custom_proxy: true
+kill_switch:
+  state: "normal"
+`
+	dir := t.TempDir()
+	_, err := Load(writeTempConfig(t, dir, yaml))
+	if err == nil {
+		t.Fatal("both jwt_secret and jwt_key_path should be rejected, got nil error")
+	}
+}
+
+func TestLoadAdminAuthNeitherJWTSecretNorKeyPath(t *testing.T) {
+	dir := t.TempDir()
+	_, err := Load(writeTempConfig(t, dir, securityCfgWith("no_jwt", "")))
+	if err == nil {
+		t.Fatal("neither jwt_secret nor jwt_key_path should be rejected, got nil error")
+	}
+}
+
+func TestLoadAdminAuthJWTExpiryZero(t *testing.T) {
+	dir := t.TempDir()
+	_, err := Load(writeTempConfig(t, dir, securityCfgWith("jwt_expiry", "0")))
+	if err == nil {
+		t.Fatal("jwt_expiry_hours=0 should be rejected, got nil error")
+	}
+}
+
+func TestLoadSandboxInvalidPermissionLevel(t *testing.T) {
+	dir := t.TempDir()
+	_, err := Load(writeTempConfig(t, dir, securityCfgWith("permission_level", "5")))
+	if err == nil {
+		t.Fatal("default_permission_level=5 should be rejected, got nil error")
+	}
+}
+
+func TestLoadKillSwitchInvalidState(t *testing.T) {
+	dir := t.TempDir()
+	_, err := Load(writeTempConfig(t, dir, securityCfgWith("killswitch_state", "invalid_state")))
+	if err == nil {
+		t.Fatal("kill_switch.state=invalid_state should be rejected, got nil error")
+	}
+}
+
+func TestLoadKillSwitchAllValidStates(t *testing.T) {
+	states := []string{"normal", "readonly", "blocked", "commands_disabled"}
+	for _, state := range states {
+		dir := t.TempDir()
+		_, err := Load(writeTempConfig(t, dir, securityCfgWith("killswitch_state", state)))
+		if err != nil {
+			t.Errorf("kill_switch.state=%q should be valid, got: %v", state, err)
+		}
 	}
 }

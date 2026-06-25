@@ -36,7 +36,7 @@ interface LogEntry {
 }
 
 interface LogsResponse {
-  logs: LogEntry[]
+  data: LogEntry[]
   total: number
   limit: number
   offset: number
@@ -239,7 +239,7 @@ export default function LogsPage() {
       )}
 
       {/* Empty state */}
-      {!isLoading && !isError && data && data.logs.length === 0 && (
+      {!isLoading && !isError && data && data.data.length === 0 && (
         <div className="flex flex-col items-center justify-center gap-3 rounded-lg border bg-card py-16 text-center">
           <SearchX className="size-8 text-muted-foreground" />
           <div>
@@ -252,7 +252,7 @@ export default function LogsPage() {
       )}
 
       {/* Data table */}
-      {!isLoading && !isError && data && data.logs.length > 0 && (
+      {!isLoading && !isError && data && data.data.length > 0 && (
         <div className="rounded-lg border">
           <Table>
             <TableHeader>
@@ -265,7 +265,7 @@ export default function LogsPage() {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {data.logs.map((log) => {
+              {data.data.map((log) => {
                 const isExpanded = expandedRows.has(log.id)
                 return (
                   <>

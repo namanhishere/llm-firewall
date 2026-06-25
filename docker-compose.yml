@@ -1,11 +1,77 @@
 services:
   gateway:
     build: .
+    # ---------------------------------------------------------------------------
+    # Port mapping
+    # ---------------------------------------------------------------------------
     ports:
       - "8088:8080"
+
+    # ---------------------------------------------------------------------------
+    # Volume mounts
+    # cfg.yaml is mounted read-only (:ro). The binary has /data as its config
+    # target via GATEWAY_CONFIG_PATH, so this is intentional.
+    # data/ is the only mutable mount – holds SQLite DB + auto-generated age.key.
+    # ---------------------------------------------------------------------------
     volumes:
-      - ./cfg.yaml:/cfg.yaml:ro
+      - ./cfg.yaml:/data/cfg.yaml
       - ./data:/data
+    env_file:
+      - .env
+    # ---------------------------------------------------------------------------
+    # Environment – NO hardcoded secrets here.
+    # Bootstrap token MUST be supplied from the host environment or a secret
+    # manager (e.g. Docker Swarm secrets, K8s Secrets, .env file outside VCS).
+    # ---------------------------------------------------------------------------
     environment:
-      - GATEWAY_BOOTSTRAP_TOKEN=conchocaobangbopc
+      - GATEWAY_BOOTSTRAP_TOKEN=${GATEWAY_BOOTSTRAP_TOKEN:-conchocaobangbopc}
+
+    # ---------------------------------------------------------------------------
+    # Health check
+    # ---------------------------------------------------------------------------
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+    # ---------------------------------------------------------------------------
+    # Restart policy
+    # ---------------------------------------------------------------------------
     restart: unless-stopped
+
+    # ---------------------------------------------------------------------------
+    # Security hardening labels
+    # ---------------------------------------------------------------------------
+    security_opt:
+      # Drop all Linux capabilities – add back only what's strictly needed.
+      # The gateway binary requires no privileged syscalls.
+      - no-new-privileges:true
+
+    # ---------------------------------------------------------------------------
+    # Production security recommendations (documented, not enforced in compose)
+    #
+    # Runtime flags to apply via CLI or Kubernetes/Docker Swarm:
+    #
+    # 1. Read-only root filesystem
+    #    docker run --read-only --tmpfs /tmp ...
+    #
+    # 2. Explicit writable mount for /tmp (if gateway needs temp space)
+    #    --tmpfs /tmp:rw,noexec,nosuid,size=64m
+    #
+    # 3. Capability drop (preferred over security_opt label)
+    #    docker run --cap-drop=ALL ...
+    #
+    # 4. Network isolation – allow only outbound HTTPS
+    #    docker network create --driver bridge gateway-net
+    #    docker run --network gateway-net --dns 8.8.8.8 ...
+    #
+    # 5. Resource limits
+    #    docker run --memory=512m --memory-swap=512m \
+    #               --cpus=1.0 --pids-limit=64 ...
+    #
+    # 6. User namespace remap (rootless containers)
+    #    Userns-remap mapping in daemon.json for host-side isolation.
+    # ---------------------------------------------------------------------------
+

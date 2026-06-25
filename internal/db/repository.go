@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/example/local-ai-gateway/internal/api"
+	"github.com/example/local-ai-gateway/internal/auth"
 	"github.com/example/local-ai-gateway/internal/db/sqlc"
 	"github.com/example/local-ai-gateway/internal/types"
 )
@@ -25,9 +26,9 @@ type sqlExecutor interface {
 	QueryRowContext(ctx context.Context, query string, args ...interface{}) *sql.Row
 }
 
-// compile-time check: *sql.DB and *sql.Tx both satisfy sqlExecutor.
-var _ sqlExecutor = (*sql.DB)(nil)
-var _ sqlExecutor = (*sql.Tx)(nil)
+// compile-time check: Repository implements the required repository interfaces.
+var _ api.AdminUserStore = (*Repository)(nil)
+var _ auth.SessionStore = (*Repository)(nil)
 
 // Repository is the concrete data-access layer implementing all repository
 // interfaces defined in the api package (UserRepository, ProviderRepository,
@@ -123,12 +124,127 @@ func (r *Repository) GetAdminUserByUsername(username string) (*types.AdminUser, 
 		return nil, fmt.Errorf("db: GetAdminUserByUsername: %w", err)
 	}
 	createdAt, _ := time.Parse("2006-01-02 15:04:05", row.CreatedAt)
+	var lockedUntil, lastLoginAt, passwordChangedAt *time.Time
+	if row.LockedUntil.Valid {
+		t, _ := time.Parse("2006-01-02 15:04:05", row.LockedUntil.String)
+		lockedUntil = &t
+	}
+	if row.LastLoginAt.Valid {
+		t, _ := time.Parse("2006-01-02 15:04:05", row.LastLoginAt.String)
+		lastLoginAt = &t
+	}
+	if row.PasswordChangedAt.Valid {
+		t, _ := time.Parse("2006-01-02 15:04:05", row.PasswordChangedAt.String)
+		passwordChangedAt = &t
+	}
 	return &types.AdminUser{
-		ID:           row.ID,
-		Username:     row.Username,
-		PasswordHash: row.PasswordHash,
-		CreatedAt:    createdAt,
+		ID:                  row.ID,
+		Username:            row.Username,
+		PasswordHash:        row.PasswordHash,
+		MustChangePassword:  row.MustChangePassword != 0,
+		FailedLoginCount:    int(row.FailedLoginCount),
+		LockedUntil:         lockedUntil,
+		LastLoginAt:         lastLoginAt,
+		PasswordChangedAt:   passwordChangedAt,
+		CreatedAt:           createdAt,
 	}, nil
+}
+
+// ==============================================================================
+// Lockout/Auth repository methods
+// ==============================================================================
+
+// ResetFailedLogin resets failed_login_count and sets last_login_at on success.
+func (r *Repository) ResetFailedLogin(adminUserID int64) error {
+	_, err := r.exec.ExecContext(context.Background(),
+		`UPDATE admin_users SET failed_login_count = 0, last_login_at = datetime('now') WHERE id = ?`,
+		adminUserID)
+	if err != nil {
+		return fmt.Errorf("db: ResetFailedLogin: %w", err)
+	}
+	return nil
+}
+
+// IncrementFailedLogin increments failed_login_count by 1.
+func (r *Repository) IncrementFailedLogin(adminUserID int64) error {
+	_, err := r.exec.ExecContext(context.Background(),
+		`UPDATE admin_users SET failed_login_count = failed_login_count + 1 WHERE id = ?`,
+		adminUserID)
+	if err != nil {
+		return fmt.Errorf("db: IncrementFailedLogin: %w", err)
+	}
+	return nil
+}
+
+// SetLockedUntil sets the locked_until timestamp for an admin user.
+func (r *Repository) SetLockedUntil(adminUserID int64, lockedUntil time.Time) error {
+	_, err := r.exec.ExecContext(context.Background(),
+		`UPDATE admin_users SET locked_until = ? WHERE id = ?`,
+		lockedUntil.Format("2006-01-02 15:04:05"), adminUserID)
+	if err != nil {
+		return fmt.Errorf("db: SetLockedUntil: %w", err)
+	}
+	return nil
+}
+
+// GetAdminUserByID looks up an admin user by ID.
+// Returns nil, nil if no admin user is found.
+func (r *Repository) GetAdminUserByID(id int64) (*types.AdminUser, error) {
+	row, err := r.queries.GetAdminByID(context.Background(), id)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("db: GetAdminUserByID: %w", err)
+	}
+	createdAt, _ := time.Parse("2006-01-02 15:04:05", row.CreatedAt)
+	var lockedUntil, lastLoginAt, passwordChangedAt *time.Time
+	if row.LockedUntil.Valid {
+		t, _ := time.Parse("2006-01-02 15:04:05", row.LockedUntil.String)
+		lockedUntil = &t
+	}
+	if row.LastLoginAt.Valid {
+		t, _ := time.Parse("2006-01-02 15:04:05", row.LastLoginAt.String)
+		lastLoginAt = &t
+	}
+	if row.PasswordChangedAt.Valid {
+		t, _ := time.Parse("2006-01-02 15:04:05", row.PasswordChangedAt.String)
+		passwordChangedAt = &t
+	}
+	return &types.AdminUser{
+		ID:                  row.ID,
+		Username:            row.Username,
+		PasswordHash:        row.PasswordHash,
+		MustChangePassword:  row.MustChangePassword != 0,
+		FailedLoginCount:    int(row.FailedLoginCount),
+		LockedUntil:         lockedUntil,
+		LastLoginAt:         lastLoginAt,
+		PasswordChangedAt:   passwordChangedAt,
+		CreatedAt:           createdAt,
+	}, nil
+}
+
+// UpdateAdminPassword updates the password hash and resets must_change_password.
+func (r *Repository) UpdateAdminPassword(adminUserID int64, passwordHash string) error {
+	_, err := r.exec.ExecContext(context.Background(),
+		`UPDATE admin_users SET password_hash = ?, must_change_password = 0,
+		 password_changed_at = datetime('now') WHERE id = ?`,
+		passwordHash, adminUserID)
+	if err != nil {
+		return fmt.Errorf("db: UpdateAdminPassword: %w", err)
+	}
+	return nil
+}
+
+// InvalidateAllSessionsForUser revokes all sessions for the given admin user.
+func (r *Repository) InvalidateAllSessionsForUser(adminUserID int64) error {
+	_, err := r.exec.ExecContext(context.Background(),
+		`UPDATE admin_sessions SET revoked_at = datetime('now') WHERE admin_user_id = ? AND revoked_at IS NULL`,
+		adminUserID)
+	if err != nil {
+		return fmt.Errorf("db: InvalidateAllSessionsForUser: %w", err)
+	}
+	return nil
 }
 
 // ==============================================================================
@@ -936,6 +1052,453 @@ func (r *Repository) GetProviderStats() ([]types.ProviderStat, error) {
 }
 
 // ==============================================================================
+// AdminSessionRepository implementation
+// ==============================================================================
+
+// CreateAdminSession creates a new admin session.
+func (r *Repository) CreateAdminSession(session *types.AdminSession) error {
+	return r.queries.CreateAdminSession(context.Background(), sqlc.CreateAdminSessionParams{
+		ID:               session.ID,
+		AdminUserID:      session.AdminUserID,
+		RefreshTokenHash: session.RefreshTokenHash,
+		CsrfSecretHash:   session.CsrfSecretHash,
+		ExpiresAt:        session.ExpiresAt.Format("2006-01-02 15:04:05"),
+		ClientIp:         session.ClientIP,
+		UserAgent:        session.UserAgent,
+	})
+}
+
+// GetAdminSessionByID retrieves a session by its ID.
+func (r *Repository) GetAdminSessionByID(id string) (*types.AdminSession, error) {
+	row, err := r.queries.GetAdminSessionByID(context.Background(), id)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("db: GetAdminSessionByID: %w", err)
+	}
+	return adminSessionFromSQLC(&row)
+}
+
+// GetAdminSessionByRefreshHash retrieves a session by its refresh token hash.
+func (r *Repository) GetAdminSessionByRefreshHash(hash string) (*types.AdminSession, error) {
+	row, err := r.queries.GetAdminSessionByRefreshHash(context.Background(), hash)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("db: GetAdminSessionByRefreshHash: %w", err)
+	}
+	return adminSessionFromSQLC(&row)
+}
+
+// ListAdminSessionsByUser returns all sessions for a given admin user.
+func (r *Repository) ListAdminSessionsByUser(adminUserID int64) ([]types.AdminSession, error) {
+	rows, err := r.queries.ListAdminSessionsByUser(context.Background(), adminUserID)
+	if err != nil {
+		return nil, fmt.Errorf("db: ListAdminSessionsByUser: %w", err)
+	}
+	return adminSessionsFromSQLC(rows)
+}
+
+// ListActiveAdminSessions returns all non-revoked, non-expired sessions.
+func (r *Repository) ListActiveAdminSessions() ([]types.AdminSession, error) {
+	rows, err := r.queries.ListActiveAdminSessions(context.Background())
+	if err != nil {
+		return nil, fmt.Errorf("db: ListActiveAdminSessions: %w", err)
+	}
+	return adminSessionsFromSQLC(rows)
+}
+
+// RevokeAdminSession marks a session as revoked.
+func (r *Repository) RevokeAdminSession(id string) error {
+	return r.queries.RevokeAdminSession(context.Background(), id)
+}
+
+// RevokeAllAdminSessionsForUser revokes all active sessions for a user.
+func (r *Repository) RevokeAllAdminSessionsForUser(adminUserID int64) error {
+	return r.queries.RevokeAllAdminSessionsForUser(context.Background(), adminUserID)
+}
+
+// UpdateAdminSessionLastSeen updates the last_seen_at timestamp.
+func (r *Repository) UpdateAdminSessionLastSeen(id string) error {
+	return r.queries.UpdateAdminSessionLastSeen(context.Background(), id)
+}
+
+// RotateAdminSessionRefresh updates the refresh token hash and expiry for a session.
+func (r *Repository) RotateAdminSessionRefresh(id string, refreshTokenHash string, expiresAt time.Time) error {
+	return r.queries.RotateAdminSessionRefresh(context.Background(), id, refreshTokenHash, expiresAt.Format("2006-01-02 15:04:05"))
+}
+
+// auth.SessionStore implementation for admin sessions.
+
+func (r *Repository) CreateAuthSession(session *auth.SessionRecord) error {
+	return r.queries.CreateAdminSession(context.Background(), sqlc.CreateAdminSessionParams{
+		ID:               session.ID,
+		AdminUserID:      session.AdminUserID,
+		RefreshTokenHash: session.RefreshTokenHash,
+		CsrfSecretHash:   session.CsrfSecretHash,
+		ExpiresAt:        session.ExpiresAt.Format("2006-01-02 15:04:05"),
+		ClientIp:         session.ClientIP,
+		UserAgent:        session.UserAgent,
+	})
+}
+
+func (r *Repository) getAdminUsernameByID(adminUserID int64) (string, error) {
+	row, err := r.queries.GetAdminByID(context.Background(), adminUserID)
+	if err != nil {
+		return "", err
+	}
+	return row.Username, nil
+}
+
+func (r *Repository) GetAuthSessionByID(id string) (*auth.SessionRecord, error) {
+	row, err := r.queries.GetAdminSessionByID(context.Background(), id)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("db: GetAuthSessionByID: %w", err)
+	}
+	createdAt, _ := time.Parse("2006-01-02 15:04:05", row.CreatedAt)
+	var revokedAt, lastSeenAt *time.Time
+	if row.RevokedAt.Valid {
+		t, _ := time.Parse("2006-01-02 15:04:05", row.RevokedAt.String)
+		revokedAt = &t
+	}
+	if row.LastSeenAt.Valid {
+		t, _ := time.Parse("2006-01-02 15:04:05", row.LastSeenAt.String)
+		lastSeenAt = &t
+	}
+	username, _ := r.getAdminUsernameByID(row.AdminUserID)
+	return &auth.SessionRecord{
+		ID:               row.ID,
+		AdminUserID:      row.AdminUserID,
+		Username:         username,
+		RefreshTokenHash: row.RefreshTokenHash,
+		CsrfSecretHash:   row.CsrfSecretHash,
+		ExpiresAt:        parseTime(row.ExpiresAt),
+		RevokedAt:        revokedAt,
+		LastSeenAt:       lastSeenAt,
+		ClientIP:         row.ClientIp,
+		UserAgent:        row.UserAgent,
+		CreatedAt:        createdAt,
+	}, nil
+}
+
+func (r *Repository) ListAuthSessionsByUserID(adminUserID int64) ([]*auth.SessionRecord, error) {
+	rows, err := r.queries.ListAdminSessionsByUser(context.Background(), adminUserID)
+	if err != nil {
+		return nil, fmt.Errorf("db: ListAuthSessionsByUserID: %w", err)
+	}
+	username, _ := r.getAdminUsernameByID(adminUserID)
+	sessions := make([]*auth.SessionRecord, 0, len(rows))
+	for _, row := range rows {
+		createdAt, _ := time.Parse("2006-01-02 15:04:05", row.CreatedAt)
+		var revokedAt, lastSeenAt *time.Time
+		if row.RevokedAt.Valid {
+			t, _ := time.Parse("2006-01-02 15:04:05", row.RevokedAt.String)
+			revokedAt = &t
+		}
+		if row.LastSeenAt.Valid {
+			t, _ := time.Parse("2006-01-02 15:04:05", row.LastSeenAt.String)
+			lastSeenAt = &t
+		}
+		sessions = append(sessions, &auth.SessionRecord{
+			ID:               row.ID,
+			AdminUserID:      row.AdminUserID,
+			Username:         username,
+			RefreshTokenHash: row.RefreshTokenHash,
+			CsrfSecretHash:   row.CsrfSecretHash,
+			ExpiresAt:        parseTime(row.ExpiresAt),
+			RevokedAt:        revokedAt,
+			LastSeenAt:       lastSeenAt,
+			ClientIP:         row.ClientIp,
+			UserAgent:        row.UserAgent,
+			CreatedAt:        createdAt,
+		})
+	}
+	return sessions, nil
+}
+
+func (r *Repository) UpdateAuthSessionLastSeen(id string, t time.Time) error {
+	return r.queries.UpdateAdminSessionLastSeen(context.Background(), id)
+}
+
+func (r *Repository) RevokeAuthSession(id string, t time.Time) error {
+	return r.queries.RevokeAdminSession(context.Background(), id)
+}
+
+func (r *Repository) RotateAuthSessionRefresh(id string, newRefreshTokenHash string) error {
+	expiresAt := time.Now().Add(24 * time.Hour)
+	return r.queries.RotateAdminSessionRefresh(context.Background(), id, newRefreshTokenHash, expiresAt.Format("2006-01-02 15:04:05"))
+}
+
+func (r *Repository) CreateSession(session *auth.SessionRecord) error {
+	return r.CreateAuthSession(session)
+}
+
+func (r *Repository) GetSessionByID(id string) (*auth.SessionRecord, error) {
+	return r.GetAuthSessionByID(id)
+}
+
+func (r *Repository) ListSessionsByUserID(adminUserID int64) ([]*auth.SessionRecord, error) {
+	return r.ListAuthSessionsByUserID(adminUserID)
+}
+
+func (r *Repository) UpdateLastSeen(id string, t time.Time) error {
+	return r.UpdateAuthSessionLastSeen(id, t)
+}
+
+func (r *Repository) RevokeSession(id string, t time.Time) error {
+	return r.RevokeAuthSession(id, t)
+}
+
+func (r *Repository) RotateRefreshToken(id string, newRefreshTokenHash string) error {
+	return r.RotateAuthSessionRefresh(id, newRefreshTokenHash)
+}
+
+func parseTime(s string) time.Time {
+	t, _ := time.Parse("2006-01-02 15:04:05", s)
+	return t
+}
+
+// ==============================================================================
+// CommandApprovalRepository implementation
+// ==============================================================================
+
+// InsertCommandApproval inserts a new command approval request.
+func (r *Repository) InsertCommandApproval(approval *types.CommandApproval) error {
+	var approvedBy sql.NullString
+	if approval.ApprovedBy != "" {
+		approvedBy = sql.NullString{String: approval.ApprovedBy, Valid: true}
+	}
+	var expiresAt sql.NullString
+	if approval.ExpiresAt != nil {
+		expiresAt = sql.NullString{String: approval.ExpiresAt.Format("2006-01-02 15:04:05"), Valid: true}
+	}
+	return r.queries.InsertCommandApproval(context.Background(), sqlc.InsertCommandApprovalParams{
+		CommandCheckID:  approval.CommandCheckID,
+		Status:         approval.Status,
+		ApprovedBy:     approvedBy,
+		Source:         approval.Source,
+		ToolName:       approval.ToolName,
+		RedactedPayload: approval.RedactedPayload,
+		PolicyDecision: approval.PolicyDecision,
+		ExpiresAt:      expiresAt,
+		DecisionReason: approval.DecisionReason,
+	})
+}
+
+// GetCommandApprovalByCheckID retrieves approval by command check ID.
+func (r *Repository) GetCommandApprovalByCheckID(commandCheckID int64) (*types.CommandApproval, error) {
+	row, err := r.queries.GetCommandApprovalByCheckID(context.Background(), commandCheckID)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("db: GetCommandApprovalByCheckID: %w", err)
+	}
+	return commandApprovalFromSQLC(&row)
+}
+
+// GetCommandApprovalByID retrieves approval by its ID.
+func (r *Repository) GetCommandApprovalByID(id int64) (*types.CommandApproval, error) {
+	row, err := r.queries.GetCommandApprovalByID(context.Background(), id)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("db: GetCommandApprovalByID: %w", err)
+	}
+	return commandApprovalFromSQLC(&row)
+}
+
+// ListPendingCommandApprovals returns all pending approval requests.
+func (r *Repository) ListPendingCommandApprovals() ([]types.CommandApproval, error) {
+	rows, err := r.queries.ListPendingCommandApprovals(context.Background())
+	if err != nil {
+		return nil, fmt.Errorf("db: ListPendingCommandApprovals: %w", err)
+	}
+	return commandApprovalsFromSQLC(rows)
+}
+
+func (r *Repository) ListAllCommandApprovals() ([]types.CommandApproval, error) {
+	rows, err := r.queries.ListAllCommandApprovals(context.Background())
+	if err != nil {
+		return nil, fmt.Errorf("db: ListAllCommandApprovals: %w", err)
+	}
+	return commandApprovalsFromSQLC(rows)
+}
+
+// ApproveCommandApproval approves a pending command approval.
+func (r *Repository) ApproveCommandApproval(id int64, approvedBy, reason string) error {
+	return r.queries.ApproveCommandApproval(context.Background(), sqlc.ApproveCommandApprovalParams{
+		ApprovedBy:     approvedBy,
+		DecisionReason: reason,
+		ID:             id,
+	})
+}
+
+// RejectCommandApproval rejects a pending command approval.
+func (r *Repository) RejectCommandApproval(id int64, approvedBy, reason string) error {
+	return r.queries.RejectCommandApproval(context.Background(), sqlc.RejectCommandApprovalParams{
+		ApprovedBy:     approvedBy,
+		DecisionReason: reason,
+		ID:             id,
+	})
+}
+
+// ExpireCommandApproval marks a specific approval as expired.
+func (r *Repository) ExpireCommandApproval(id int64) error {
+	return r.queries.ExpireCommandApproval(context.Background(), id)
+}
+
+// ExpirePendingCommandApprovals marks all expired pending approvals.
+func (r *Repository) ExpirePendingCommandApprovals() error {
+	return r.queries.ExpirePendingCommandApprovals(context.Background())
+}
+
+// ==============================================================================
+// SafetyEventRepository implementation
+// ==============================================================================
+
+// InsertSafetyEvent inserts a new safety event.
+func (r *Repository) InsertSafetyEvent(event *types.SafetyEvent) error {
+	patternsJSON, _ := json.Marshal(event.MatchedPatterns)
+	return r.queries.InsertSafetyEvent(context.Background(), sqlc.InsertSafetyEventParams{
+		EventType:       event.EventType,
+		Description:     event.Description,
+		UserID:          event.UserID,
+		Stage:           event.Stage,
+		Action:          event.Action,
+		MatchedPatterns: string(patternsJSON),
+		RedactedPreview: event.RedactedPreview,
+	})
+}
+
+// ListSafetyEvents returns safety events with pagination.
+func (r *Repository) ListSafetyEvents(offset, limit int64) ([]types.SafetyEvent, error) {
+	rows, err := r.queries.ListSafetyEvents(context.Background(), sqlc.ListSafetyEventsParams{
+		Offset: offset,
+		Limit:  limit,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("db: ListSafetyEvents: %w", err)
+	}
+	return safetyEventsFromSQLC(rows)
+}
+
+// ListSafetyEventsByStage returns safety events filtered by stage.
+func (r *Repository) ListSafetyEventsByStage(stage string, offset, limit int64) ([]types.SafetyEvent, error) {
+	rows, err := r.queries.ListSafetyEventsByStage(context.Background(), sqlc.ListSafetyEventsByStageParams{
+		Stage:  stage,
+		Offset: offset,
+		Limit:  limit,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("db: ListSafetyEventsByStage: %w", err)
+	}
+	return safetyEventsFromSQLC(rows)
+}
+
+// ListSafetyEventsByType returns safety events filtered by event type.
+func (r *Repository) ListSafetyEventsByType(eventType string, offset, limit int64) ([]types.SafetyEvent, error) {
+	rows, err := r.queries.ListSafetyEventsByType(context.Background(), sqlc.ListSafetyEventsByTypeParams{
+		EventType: eventType,
+		Offset:    offset,
+		Limit:     limit,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("db: ListSafetyEventsByType: %w", err)
+	}
+	return safetyEventsFromSQLC(rows)
+}
+
+// ListSafetyEventsByUser returns safety events for a specific user.
+func (r *Repository) ListSafetyEventsByUser(userID int64, offset, limit int64) ([]types.SafetyEvent, error) {
+	rows, err := r.queries.ListSafetyEventsByUser(context.Background(), sqlc.ListSafetyEventsByUserParams{
+		UserID: userID,
+		Offset: offset,
+		Limit:  limit,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("db: ListSafetyEventsByUser: %w", err)
+	}
+	return safetyEventsFromSQLC(rows)
+}
+
+// GetSafetyEventByID retrieves a safety event by ID.
+func (r *Repository) GetSafetyEventByID(id int64) (*types.SafetyEvent, error) {
+	row, err := r.queries.GetSafetyEventByID(context.Background(), id)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("db: GetSafetyEventByID: %w", err)
+	}
+	return safetyEventFromSQLC(&row)
+}
+
+// ==============================================================================
+// AuditChainRepository implementation
+// ==============================================================================
+
+// InsertAuditLogWithChain inserts an audit log with chain fields.
+func (r *Repository) InsertAuditLogWithChain(entry *types.AuditLog) error {
+	detailsStr := string(entry.Details)
+	if detailsStr == "" {
+		detailsStr = "{}"
+	}
+	return r.queries.InsertAuditLog(context.Background(), sqlc.InsertAuditLogParams{
+		Actor:        entry.Actor,
+		Action:       entry.Action,
+		Target:       entry.Target,
+		Details:      detailsStr,
+		PrevHash:     entry.PrevHash,
+		RecordHash:   entry.RecordHash,
+		ChainVersion: entry.ChainVersion,
+		RequestID:    entry.RequestID,
+		ActorType:    entry.ActorType,
+	})
+}
+
+// GetLastAuditLog retrieves the most recent audit log entry.
+func (r *Repository) GetLastAuditLog() (*types.AuditLog, error) {
+	row, err := r.queries.GetLastAuditLog(context.Background())
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("db: GetLastAuditLog: %w", err)
+	}
+	return auditLogFromSQLC(&row)
+}
+
+// VerifyAuditChain verifies the integrity of the audit chain for a given version.
+func (r *Repository) VerifyAuditChain(chainVersion int64) ([]types.AuditLog, error) {
+	rows, err := r.queries.VerifyAuditChain(context.Background(), sqlc.VerifyAuditChainParams{
+		ChainVersion: chainVersion,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("db: VerifyAuditChain: %w", err)
+	}
+	return auditLogsFromSQLC(rows)
+}
+
+// ExportAuditLogs exports audit logs within a time range.
+func (r *Repository) ExportAuditLogs(startTime, endTime time.Time) ([]types.AuditLog, error) {
+	rows, err := r.queries.ExportAuditLogs(context.Background(), sqlc.ExportAuditLogsParams{
+		StartTime: startTime.Format("2006-01-02 15:04:05"),
+		EndTime:   endTime.Format("2006-01-02 15:04:05"),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("db: ExportAuditLogs: %w", err)
+	}
+	return auditLogsFromSQLC(rows)
+}
+
+// ==============================================================================
 // Internal helpers — type mapping between sqlc/DB and domain types
 // ==============================================================================
 
@@ -1050,4 +1613,160 @@ func scanProviders(rows *sql.Rows) ([]*types.Provider, error) {
 		return nil, fmt.Errorf("db: scan providers rows: %w", err)
 	}
 	return providers, nil
+}
+
+// adminSessionFromSQLC converts a sqlc.AdminSession to a types.AdminSession.
+func adminSessionFromSQLC(row *sqlc.AdminSession) (*types.AdminSession, error) {
+	expiresAt, _ := time.Parse("2006-01-02 15:04:05", row.ExpiresAt)
+	var revokedAt *time.Time
+	if row.RevokedAt.Valid {
+		t, _ := time.Parse("2006-01-02 15:04:05", row.RevokedAt.String)
+		revokedAt = &t
+	}
+	var lastSeenAt *time.Time
+	if row.LastSeenAt.Valid {
+		t, _ := time.Parse("2006-01-02 15:04:05", row.LastSeenAt.String)
+		lastSeenAt = &t
+	}
+	createdAt, _ := time.Parse("2006-01-02 15:04:05", row.CreatedAt)
+	return &types.AdminSession{
+		ID:               row.ID,
+		AdminUserID:      row.AdminUserID,
+		RefreshTokenHash: row.RefreshTokenHash,
+		CsrfSecretHash:   row.CsrfSecretHash,
+		ExpiresAt:        expiresAt,
+		RevokedAt:        revokedAt,
+		LastSeenAt:       lastSeenAt,
+		ClientIP:         row.ClientIp,
+		UserAgent:        row.UserAgent,
+		CreatedAt:        createdAt,
+	}, nil
+}
+
+// adminSessionsFromSQLC converts multiple sqlc.AdminSession rows.
+func adminSessionsFromSQLC(rows []sqlc.AdminSession) ([]types.AdminSession, error) {
+	sessions := make([]types.AdminSession, 0, len(rows))
+	for i := range rows {
+		s, err := adminSessionFromSQLC(&rows[i])
+		if err != nil {
+			return nil, fmt.Errorf("db: adminSessionsFromSQLC: %w", err)
+		}
+		sessions = append(sessions, *s)
+	}
+	return sessions, nil
+}
+
+// commandApprovalFromSQLC converts a sqlc.CommandApproval to a types.CommandApproval.
+func commandApprovalFromSQLC(row *sqlc.CommandApproval) (*types.CommandApproval, error) {
+	createdAt, _ := time.Parse("2006-01-02 15:04:05", row.CreatedAt)
+	var approvedBy string
+	if row.ApprovedBy.Valid {
+		approvedBy = row.ApprovedBy.String
+	}
+	var expiresAt *time.Time
+	if row.ExpiresAt.Valid {
+		t, _ := time.Parse("2006-01-02 15:04:05", row.ExpiresAt.String)
+		expiresAt = &t
+	}
+	var resolvedAt *time.Time
+	if row.ResolvedAt.Valid {
+		t, _ := time.Parse("2006-01-02 15:04:05", row.ResolvedAt.String)
+		resolvedAt = &t
+	}
+	return &types.CommandApproval{
+		ID:              row.ID,
+		CommandCheckID:  row.CommandCheckID,
+		Status:          row.Status,
+		ApprovedBy:      approvedBy,
+		Source:          row.Source,
+		ToolName:        row.ToolName,
+		RedactedPayload: row.RedactedPayload,
+		PolicyDecision:  row.PolicyDecision,
+		ExpiresAt:       expiresAt,
+		ResolvedAt:      resolvedAt,
+		DecisionReason:  row.DecisionReason,
+		CreatedAt:       createdAt,
+	}, nil
+}
+
+// commandApprovalsFromSQLC converts multiple sqlc.CommandApproval rows.
+func commandApprovalsFromSQLC(rows []sqlc.CommandApproval) ([]types.CommandApproval, error) {
+	approvals := make([]types.CommandApproval, 0, len(rows))
+	for i := range rows {
+		a, err := commandApprovalFromSQLC(&rows[i])
+		if err != nil {
+			return nil, fmt.Errorf("db: commandApprovalsFromSQLC: %w", err)
+		}
+		approvals = append(approvals, *a)
+	}
+	return approvals, nil
+}
+
+// safetyEventFromSQLC converts a sqlc.SafetyEvent to a types.SafetyEvent.
+func safetyEventFromSQLC(row *sqlc.SafetyEvent) (*types.SafetyEvent, error) {
+	createdAt, _ := time.Parse("2006-01-02 15:04:05", row.CreatedAt)
+	var patterns []string
+	if row.MatchedPatterns != "" {
+		if err := json.Unmarshal([]byte(row.MatchedPatterns), &patterns); err != nil {
+			return nil, fmt.Errorf("db: unmarshal matched_patterns: %w", err)
+		}
+	}
+	if patterns == nil {
+		patterns = []string{}
+	}
+	return &types.SafetyEvent{
+		ID:              row.ID,
+		EventType:       row.EventType,
+		Description:    row.Description,
+		UserID:          row.UserID,
+		Stage:           row.Stage,
+		Action:          row.Action,
+		MatchedPatterns: patterns,
+		RedactedPreview: row.RedactedPreview,
+		CreatedAt:       createdAt,
+	}, nil
+}
+
+// safetyEventsFromSQLC converts multiple sqlc.SafetyEvent rows.
+func safetyEventsFromSQLC(rows []sqlc.SafetyEvent) ([]types.SafetyEvent, error) {
+	events := make([]types.SafetyEvent, 0, len(rows))
+	for i := range rows {
+		e, err := safetyEventFromSQLC(&rows[i])
+		if err != nil {
+			return nil, fmt.Errorf("db: safetyEventsFromSQLC: %w", err)
+		}
+		events = append(events, *e)
+	}
+	return events, nil
+}
+
+// auditLogFromSQLC converts a sqlc.AuditLog to a types.AuditLog.
+func auditLogFromSQLC(row *sqlc.AuditLog) (*types.AuditLog, error) {
+	createdAt, _ := time.Parse("2006-01-02 15:04:05", row.CreatedAt)
+	return &types.AuditLog{
+		ID:           row.ID,
+		Actor:        row.Actor,
+		Action:       row.Action,
+		Target:       row.Target,
+		Details:      json.RawMessage(row.Details),
+		PrevHash:     row.PrevHash,
+		RecordHash:   row.RecordHash,
+		ChainVersion: row.ChainVersion,
+		RequestID:    row.RequestID,
+		ActorType:    row.ActorType,
+		CreatedAt:    createdAt,
+	}, nil
+}
+
+// auditLogsFromSQLC converts multiple sqlc.AuditLog rows.
+func auditLogsFromSQLC(rows []sqlc.AuditLog) ([]types.AuditLog, error) {
+	logs := make([]types.AuditLog, 0, len(rows))
+	for i := range rows {
+		l, err := auditLogFromSQLC(&rows[i])
+		if err != nil {
+			return nil, fmt.Errorf("db: auditLogsFromSQLC: %w", err)
+		}
+		logs = append(logs, *l)
+	}
+	return logs, nil
 }

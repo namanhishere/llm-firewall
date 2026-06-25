@@ -106,6 +106,10 @@ func (m *mockHealthTester) TestHealth(baseURL string) (bool, time.Duration, erro
 	return m.healthy, m.latency, m.err
 }
 
+func (m *mockHealthTester) TestHealthWithAuth(baseURL, apiKey string) (bool, time.Duration, error) {
+	return m.healthy, m.latency, m.err
+}
+
 // ---- Context helpers for tests ----
 
 // adminCtxKey is a context key used by tests to simulate admin authentication.
@@ -808,8 +812,18 @@ func TestProvidersHandler_TestHealth_NoHealthTester(t *testing.T) {
 
 	h.HandleTest(rr, req)
 
-	if rr.Code != http.StatusInternalServerError {
-		t.Fatalf("Expected 500, got %d", rr.Code)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d", rr.Code)
+	}
+
+	var resp healthTestResponse
+	decodeJSON(t, rr.Body.Bytes(), &resp)
+
+	if resp.Status != "not_tested" {
+		t.Errorf("Expected status 'not_tested', got '%s'", resp.Status)
+	}
+	if resp.LatencyMs != 0 {
+		t.Errorf("Expected latency_ms 0, got %d", resp.LatencyMs)
 	}
 }
 

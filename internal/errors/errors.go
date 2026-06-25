@@ -111,3 +111,16 @@ func ErrInternalServer(msg string) *APIError {
 func ErrValidation(msg string) *APIError {
 	return &APIError{StatusCode: 400, Code: "validation_error", Message: msg}
 }
+
+// ErrDLPViolation returns a 400 Bad Request error for DLP policy violations.
+// The details map includes the matched pattern IDs for client feedback.
+func ErrDLPViolation(patterns []string) *APIError {
+	return &APIError{
+		StatusCode: 400,
+		Code:       "dlp_violation",
+		Message:    "request contains prohibited content",
+		Details: map[string]interface{}{
+			"matched_patterns": patterns,
+		},
+	}
+}

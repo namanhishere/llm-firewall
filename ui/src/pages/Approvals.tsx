@@ -1,28 +1,15 @@
-import { useState } from "react"
+import { useState, useEffect, useCallback } from "react"
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query"
-import { Loader2, SearchX, AlertCircle } from "lucide-react"
-import api from "@/lib/api"
+import { Loader2, SearchX, AlertCircle, Clock, CheckCircle2, XCircle, Timer } from "lucide-react"
+import { listApprovals, approveApproval, rejectApproval } from "@/lib/api"
+import type { ApprovalEntry, ApprovalStatus } from "@/lib/api"
 import { cn } from "@/lib/utils"
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table"
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
-import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
 import { Skeleton } from "@/components/ui/skeleton"
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select"
+import { Textarea } from "@/components/ui/textarea"
+import { Label } from "@/components/ui/label"
 import {
   Dialog,
   DialogContent,
@@ -32,56 +19,21 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
-
-type RiskLevel = "LOW" | "MEDIUM" | "HIGH" | "BLOCK"
-type ApprovalStatus = "pending" | "approved" | "rejected"
-
-interface ApprovalEntry {
-  id: string
-  timestamp: string
-  user: string
-  command_text: string
-  risk_level: RiskLevel
-  status: ApprovalStatus
-}
-
-interface ApprovalsResponse {
-  approvals: ApprovalEntry[]
-  total: number
-}
-
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
-const RISK_BADGE_CLASSES: Record<RiskLevel, string> = {
-  LOW: "bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-400",
-  MEDIUM: "bg-yellow-100 text-yellow-800 dark:bg-yellow-900/30 dark:text-yellow-400",
-  HIGH: "bg-orange-100 text-orange-800 dark:bg-orange-900/30 dark:text-orange-400",
-  BLOCK: "bg-red-100 text-red-800 dark:bg-red-900/30 dark:text-red-400",
-}
-
-const STATUS_BADGE_CLASSES: Record<ApprovalStatus, string> = {
-  pending: "bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-400",
-  approved: "bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-400",
-  rejected: "bg-red-100 text-red-800 dark:bg-red-900/30 dark:text-red-400",
-}
-
-const STATUS_FILTER_OPTIONS = [
+const STATUS_TABS: { value: ApprovalStatus | "all"; label: string }[] = [
   { value: "all", label: "All" },
   { value: "pending", label: "Pending" },
   { value: "approved", label: "Approved" },
   { value: "rejected", label: "Rejected" },
+  { value: "expired", label: "Expired" },
 ]
 
-const COMMAND_TRUNCATE_LENGTH = 50
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+const STATUS_BADGE_CLASSES: Record<ApprovalStatus, string> = {
+  pending: "bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-400",
+  pending_approval: "bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-400",
+  approved: "bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-400",
+  rejected: "bg-red-100 text-red-800 dark:bg-red-900/30 dark:text-red-400",
+  expired: "bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-400",
+}
 
 function formatTimestamp(ts: string): string {
   try {
@@ -92,24 +44,236 @@ function formatTimestamp(ts: string): string {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Component
-// ---------------------------------------------------------------------------
+function formatTTL(expiresAt: string): { text: string; expired: boolean } {
+  const expiry = new Date(expiresAt)
+  const now = new Date()
+  const diff = expiry.getTime() - now.getTime()
+
+  if (diff <= 0) {
+    return { text: "Expired", expired: true }
+  }
+
+  const totalSeconds = Math.floor(diff / 1000)
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+
+  if (minutes > 0) {
+    return { text: `${minutes}m ${seconds}s`, expired: false }
+  }
+  return { text: `${seconds}s`, expired: false }
+}
+
+function TTLCountdown({ expiresAt }: { expiresAt: string }) {
+  const [ttl, setTTL] = useState(() => formatTTL(expiresAt))
+
+  useEffect(() => {
+    const interval = setInterval(() => {
+      setTTL(formatTTL(expiresAt))
+    }, 1000)
+    return () => clearInterval(interval)
+  }, [expiresAt])
+
+  return (
+    <span
+      className={cn(
+        "inline-flex items-center gap-1 font-mono text-sm font-medium",
+        ttl.expired ? "text-red-600 dark:text-red-400" : "text-amber-600 dark:text-amber-400"
+      )}
+    >
+      <Timer className="size-3.5" />
+      {ttl.text}
+    </span>
+  )
+}
+
+function PendingApprovalCard({
+  approval,
+  onApprove,
+  onReject,
+  isApproving,
+  isRejecting,
+}: {
+  approval: ApprovalEntry
+  onApprove: (id: number) => void
+  onReject: (id: number) => void
+  isApproving: boolean
+  isRejecting: boolean
+}) {
+  const [dialogOpen, setDialogOpen] = useState(false)
+  const [dialogAction, setDialogAction] = useState<"approve" | "reject">("approve")
+  const [reason, setReason] = useState("")
+
+  const openDialog = (action: "approve" | "reject") => {
+    setDialogAction(action)
+    setReason("")
+    setDialogOpen(true)
+  }
+
+  const handleConfirm = () => {
+    if (!reason.trim()) return
+    if (dialogAction === "approve") {
+      onApprove(approval.id)
+    } else {
+      onReject(approval.id)
+    }
+    setDialogOpen(false)
+  }
+
+  return (
+    <>
+      <Card className="border-l-4 border-l-blue-500">
+        <CardHeader className="pb-3">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Clock className="size-5 text-blue-600 dark:text-blue-400" />
+              <CardTitle className="text-base font-semibold">{approval.tool_name}</CardTitle>
+            </div>
+            <div className="flex items-center gap-2">
+              <Badge className={cn("capitalize", STATUS_BADGE_CLASSES[approval.status])}>
+                {approval.status === "pending_approval" ? "Pending" : approval.status}
+              </Badge>
+              {approval.expires_at && <TTLCountdown expiresAt={approval.expires_at} />}
+            </div>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div>
+            <p className="mb-1 text-xs font-medium text-muted-foreground">Command Preview</p>
+            <div className="rounded-md bg-muted/50 p-3">
+              <code className="font-mono text-sm break-all">{approval.redacted_payload}</code>
+            </div>
+          </div>
+
+          <div>
+            <p className="mb-1 text-xs font-medium text-muted-foreground">Policy Decision</p>
+            <p className="text-sm">{approval.policy_decision}</p>
+          </div>
+
+          <div className="flex items-center gap-2 pt-2">
+            <Button
+              variant="default"
+              size="sm"
+              className="bg-green-600 hover:bg-green-700 text-white"
+              onClick={() => openDialog("approve")}
+              disabled={isApproving || isRejecting}
+            >
+              {isApproving ? <Loader2 className="size-4 animate-spin" /> : <CheckCircle2 className="size-4" />}
+              Approve
+            </Button>
+            <Button
+              variant="destructive"
+              size="sm"
+              onClick={() => openDialog("reject")}
+              disabled={isApproving || isRejecting}
+            >
+              {isRejecting ? <Loader2 className="size-4 animate-spin" /> : <XCircle className="size-4" />}
+              Reject
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+
+      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>
+              {dialogAction === "approve" ? "Approve" : "Reject"} Command Approval
+            </DialogTitle>
+            <DialogDescription>
+              {dialogAction === "approve"
+                ? "You are about to approve this command. Please provide a reason for your decision."
+                : "You are about to reject this command. Please provide a reason for your decision."}
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-3">
+            <div>
+              <p className="mb-1 text-xs font-medium text-muted-foreground">Command</p>
+              <div className="rounded-md bg-muted/50 p-2">
+                <code className="font-mono text-xs break-all">{approval.redacted_payload}</code>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="decision-reason">Reason (required)</Label>
+              <Textarea
+                id="decision-reason"
+                placeholder="Enter your reason for this decision..."
+                value={reason}
+                onChange={(e) => setReason(e.target.value)}
+                rows={3}
+                required
+              />
+            </div>
+          </div>
+
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDialogOpen(false)}>
+              Cancel
+            </Button>
+            <Button
+              variant={dialogAction === "approve" ? "default" : "destructive"}
+              onClick={handleConfirm}
+              disabled={!reason.trim()}
+              className={dialogAction === "approve" ? "bg-green-600 hover:bg-green-700" : ""}
+            >
+              {dialogAction === "approve" ? "Confirm Approve" : "Confirm Reject"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
+  )
+}
+
+function ResolvedApprovalItem({ approval }: { approval: ApprovalEntry }) {
+  const isApproved = approval.status === "approved"
+  const isRejected = approval.status === "rejected"
+  const isExpired = approval.status === "expired"
+
+  return (
+    <div className="flex items-start gap-3 rounded-lg border p-3">
+      <div className="mt-0.5">
+        {isApproved && <CheckCircle2 className="size-5 text-green-600 dark:text-green-400" />}
+        {isRejected && <XCircle className="size-5 text-red-600 dark:text-red-400" />}
+        {isExpired && <Clock className="size-5 text-gray-500 dark:text-gray-400" />}
+      </div>
+      <div className="min-w-0 flex-1 space-y-1">
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="font-medium text-sm">{approval.tool_name}</span>
+          <Badge className={cn("capitalize", STATUS_BADGE_CLASSES[approval.status])}>
+            {approval.status === "pending_approval" ? "Pending" : approval.status}
+          </Badge>
+        </div>
+        <div className="rounded bg-muted/30 p-2">
+          <code className="font-mono text-xs break-all text-muted-foreground">{approval.redacted_payload}</code>
+        </div>
+        <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+          {approval.approved_by && (
+            <span>
+              <span className="font-medium">By:</span> {approval.approved_by}
+            </span>
+          )}
+          {approval.decision_reason && (
+            <span>
+              <span className="font-medium">Reason:</span> {approval.decision_reason}
+            </span>
+          )}
+          {approval.resolved_at && (
+            <span>
+              <span className="font-medium">Resolved:</span> {formatTimestamp(approval.resolved_at)}
+            </span>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
 
 export default function ApprovalsPage() {
   const queryClient = useQueryClient()
-  const [statusFilter, setStatusFilter] = useState("all")
-  const [expandedCommands, setExpandedCommands] = useState<Set<string>>(new Set())
-  const [actionLoading, setActionLoading] = useState<Set<string>>(new Set())
-
-  // Ban Pattern dialog state
-  const [banDialogOpen, setBanDialogOpen] = useState(false)
-  const [banPattern, setBanPattern] = useState("")
-  const [banAction, setBanAction] = useState("block")
-
-  // ------------------------------------------------------------------
-  // Queries
-  // ------------------------------------------------------------------
+  const [statusFilter, setStatusFilter] = useState<ApprovalStatus | "all">("all")
+  const [pendingAction, setPendingAction] = useState<{ id: number; action: "approve" | "reject" } | null>(null)
 
   const {
     data,
@@ -117,24 +281,18 @@ export default function ApprovalsPage() {
     isError,
     error,
     isFetching,
-  } = useQuery<ApprovalsResponse>({
+  } = useQuery({
     queryKey: ["approvals", statusFilter],
     queryFn: async () => {
-      const params: Record<string, string> = {}
-      if (statusFilter !== "all") params.status = statusFilter
-      const res = await api.get<ApprovalsResponse>("/api/admin/approvals", { params })
-      return res.data
+      const result = await listApprovals(statusFilter === "all" ? undefined : statusFilter)
+      return { approvals: result.approvals ?? [], total: result.total ?? result.approvals?.length ?? 0 }
     },
-    refetchInterval: 15_000,
+    refetchInterval: 10_000,
   })
 
-  // ------------------------------------------------------------------
-  // Mutations
-  // ------------------------------------------------------------------
-
   const approveMutation = useMutation({
-    mutationFn: async (id: string) => {
-      await api.post(`/api/admin/approvals/${id}/approve`)
+    mutationFn: async ({ id, reason }: { id: number; reason: string }) => {
+      await approveApproval(id, reason)
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["approvals"] })
@@ -142,145 +300,96 @@ export default function ApprovalsPage() {
   })
 
   const rejectMutation = useMutation({
-    mutationFn: async (id: string) => {
-      await api.post(`/api/admin/approvals/${id}/reject`)
+    mutationFn: async ({ id, reason }: { id: number; reason: string }) => {
+      await rejectApproval(id, reason)
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["approvals"] })
     },
   })
 
-  const banPatternMutation = useMutation({
-    mutationFn: async (payload: { pattern: string; action: string }) => {
-      await api.post("/api/admin/approvals/patterns", payload)
+  const handleApprove = useCallback(
+    async (id: number) => {
+      setPendingAction({ id, action: "approve" })
+      try {
+        await approveMutation.mutateAsync({ id, reason: "Approved via admin UI" })
+      } finally {
+        setPendingAction(null)
+      }
     },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["approvals"] })
-      setBanDialogOpen(false)
-      setBanPattern("")
-      setBanAction("block")
+    [approveMutation]
+  )
+
+  const handleReject = useCallback(
+    async (id: number) => {
+      setPendingAction({ id, action: "reject" })
+      try {
+        await rejectMutation.mutateAsync({ id, reason: "Rejected via admin UI" })
+      } finally {
+        setPendingAction(null)
+      }
     },
-  })
+    [rejectMutation]
+  )
 
-  // ------------------------------------------------------------------
-  // Handlers
-  // ------------------------------------------------------------------
-
-  async function handleApprove(id: string) {
-    setActionLoading((prev) => new Set(prev).add(id))
-    try {
-      await approveMutation.mutateAsync(id)
-    } finally {
-      setActionLoading((prev) => {
-        const next = new Set(prev)
-        next.delete(id)
-        return next
-      })
-    }
-  }
-
-  async function handleReject(id: string) {
-    setActionLoading((prev) => new Set(prev).add(id))
-    try {
-      await rejectMutation.mutateAsync(id)
-    } finally {
-      setActionLoading((prev) => {
-        const next = new Set(prev)
-        next.delete(id)
-        return next
-      })
-    }
-  }
-
-  function toggleCommand(id: string) {
-    setExpandedCommands((prev) => {
-      const next = new Set(prev)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
-      return next
-    })
-  }
-
-  function handleBanPatternSubmit(e: React.FormEvent) {
-    e.preventDefault()
-    if (!banPattern.trim()) return
-    banPatternMutation.mutate({ pattern: banPattern.trim(), action: banAction })
-  }
-
-  // ------------------------------------------------------------------
-  // Render
-  // ------------------------------------------------------------------
+  const pendingApprovals = data?.approvals.filter(
+    (a) => a.status === "pending" || a.status === "pending_approval"
+  ) ?? []
+  const resolvedApprovals = data?.approvals.filter(
+    (a) => a.status !== "pending" && a.status !== "pending_approval"
+  ) ?? []
 
   return (
-    <div className="space-y-4">
-      {/* Toolbar */}
-      <div className="flex flex-wrap items-end justify-between gap-3 rounded-lg border bg-card p-4">
-        <div className="flex items-end gap-3">
-          {/* Status filter */}
-          <div className="flex flex-col gap-1.5">
-            <label className="text-xs font-medium text-muted-foreground">Status</label>
-            <Select value={statusFilter} onValueChange={setStatusFilter}>
-              <SelectTrigger className="w-[140px]">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {STATUS_FILTER_OPTIONS.map((opt) => (
-                  <SelectItem key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-1 rounded-lg border bg-card p-1">
+          {STATUS_TABS.map((tab) => (
+            <button
+              key={tab.value}
+              onClick={() => setStatusFilter(tab.value)}
+              className={cn(
+                "rounded-md px-3 py-1.5 text-sm font-medium transition-colors",
+                statusFilter === tab.value
+                  ? "bg-primary text-primary-foreground"
+                  : "text-muted-foreground hover:bg-muted hover:text-foreground"
+              )}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
 
-          {/* Auto-refresh indicator */}
+        <div className="flex items-center gap-3">
           {isFetching && !isLoading && (
-            <div className="flex items-center gap-1.5 self-end pb-0.5">
+            <div className="flex items-center gap-1.5">
               <Loader2 className="size-4 animate-spin text-muted-foreground" />
               <span className="text-xs text-muted-foreground">Refreshing…</span>
             </div>
           )}
+          {data && (
+            <p className="text-sm text-muted-foreground">
+              {data.total} approval{data.total !== 1 ? "s" : ""}
+            </p>
+          )}
         </div>
-
-        {/* Total count */}
-        {data && (
-          <p className="text-xs text-muted-foreground self-end pb-0.5">
-            {data.total} approval{data.total !== 1 ? "s" : ""}
-          </p>
-        )}
       </div>
 
-      {/* Loading state */}
       {isLoading && (
-        <div className="rounded-lg border">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Timestamp</TableHead>
-                <TableHead>User</TableHead>
-                <TableHead>Command</TableHead>
-                <TableHead>Risk Level</TableHead>
-                <TableHead>Status</TableHead>
-                <TableHead className="w-[200px]">Actions</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {Array.from({ length: 5 }).map((_, i) => (
-                <TableRow key={`skel-${i}`}>
-                  <TableCell><Skeleton className="h-4 w-36" /></TableCell>
-                  <TableCell><Skeleton className="h-4 w-24" /></TableCell>
-                  <TableCell><Skeleton className="h-4 w-40" /></TableCell>
-                  <TableCell><Skeleton className="h-5 w-16 rounded-full" /></TableCell>
-                  <TableCell><Skeleton className="h-5 w-20 rounded-full" /></TableCell>
-                  <TableCell><Skeleton className="h-8 w-40" /></TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
+        <div className="space-y-4">
+          {[1, 2, 3].map((i) => (
+            <Card key={i}>
+              <CardHeader>
+                <Skeleton className="h-6 w-48" />
+              </CardHeader>
+              <CardContent className="space-y-3">
+                <Skeleton className="h-16 w-full" />
+                <Skeleton className="h-8 w-32" />
+              </CardContent>
+            </Card>
+          ))}
         </div>
       )}
 
-      {/* Error state */}
       {isError && !isLoading && (
         <div className="flex flex-col items-center justify-center gap-3 rounded-lg border bg-card py-16 text-center">
           <AlertCircle className="size-8 text-destructive" />
@@ -293,7 +402,6 @@ export default function ApprovalsPage() {
         </div>
       )}
 
-      {/* Empty state */}
       {!isLoading && !isError && data && data.approvals.length === 0 && (
         <div className="flex flex-col items-center justify-center gap-3 rounded-lg border bg-card py-16 text-center">
           <SearchX className="size-8 text-muted-foreground" />
@@ -308,170 +416,40 @@ export default function ApprovalsPage() {
         </div>
       )}
 
-      {/* Data table */}
       {!isLoading && !isError && data && data.approvals.length > 0 && (
-        <div className="rounded-lg border">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead className="w-[180px]">Timestamp</TableHead>
-                <TableHead>User</TableHead>
-                <TableHead>Command</TableHead>
-                <TableHead>Risk Level</TableHead>
-                <TableHead>Status</TableHead>
-                <TableHead className="w-[220px]">Actions</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {data.approvals.map((entry) => {
-                const isExpanded = expandedCommands.has(entry.id)
-                const isLoadingAction = actionLoading.has(entry.id)
-                const isPending = entry.status === "pending"
-                const needsTruncate = entry.command_text.length > COMMAND_TRUNCATE_LENGTH
+        <div className="space-y-6">
+          {pendingApprovals.length > 0 && (
+            <div className="space-y-4">
+              <h2 className="text-lg font-semibold">Pending Approvals ({pendingApprovals.length})</h2>
+              <div className="grid gap-4 lg:grid-cols-2 xl:grid-cols-3">
+                {pendingApprovals.map((approval) => (
+                  <PendingApprovalCard
+                    key={approval.id}
+                    approval={approval}
+                    onApprove={handleApprove}
+                    onReject={handleReject}
+                    isApproving={pendingAction?.id === approval.id && pendingAction?.action === "approve"}
+                    isRejecting={pendingAction?.id === approval.id && pendingAction?.action === "reject"}
+                  />
+                ))}
+              </div>
+            </div>
+          )}
 
-                return (
-                  <TableRow key={entry.id}>
-                    <TableCell className="text-xs text-muted-foreground whitespace-nowrap">
-                      {formatTimestamp(entry.timestamp)}
-                    </TableCell>
-                    <TableCell className="font-medium whitespace-nowrap">
-                      {entry.user}
-                    </TableCell>
-                    <TableCell className="max-w-[300px]">
-                      <button
-                        type="button"
-                        onClick={() => needsTruncate && toggleCommand(entry.id)}
-                        className={cn(
-                          "text-left font-mono text-xs leading-relaxed whitespace-pre-wrap break-all",
-                          needsTruncate && "cursor-pointer hover:text-foreground/80 transition-colors",
-                          !needsTruncate && "cursor-default",
-                        )}
-                        title={needsTruncate ? (isExpanded ? "Click to collapse" : "Click to expand") : undefined}
-                      >
-                        {needsTruncate && !isExpanded
-                          ? entry.command_text.slice(0, COMMAND_TRUNCATE_LENGTH) + "…"
-                          : entry.command_text}
-                      </button>
-                    </TableCell>
-                    <TableCell>
-                      <Badge className={cn("font-semibold", RISK_BADGE_CLASSES[entry.risk_level])}>
-                        {entry.risk_level}
-                      </Badge>
-                    </TableCell>
-                    <TableCell>
-                      <Badge className={cn("capitalize", STATUS_BADGE_CLASSES[entry.status])}>
-                        {entry.status}
-                      </Badge>
-                    </TableCell>
-                    <TableCell>
-                      <div className="flex items-center gap-1.5">
-                        {isPending ? (
-                          <>
-                            <Button
-                              variant="default"
-                              size="xs"
-                              className="bg-green-600 hover:bg-green-700 text-white"
-                              onClick={() => handleApprove(entry.id)}
-                              disabled={isLoadingAction}
-                            >
-                              {isLoadingAction && approveMutation.isPending ? (
-                                <Loader2 className="size-3 animate-spin" />
-                              ) : null}
-                              Approve
-                            </Button>
-                            <Button
-                              variant="destructive"
-                              size="xs"
-                              onClick={() => handleReject(entry.id)}
-                              disabled={isLoadingAction}
-                            >
-                              {isLoadingAction && rejectMutation.isPending ? (
-                                <Loader2 className="size-3 animate-spin" />
-                              ) : null}
-                              Reject
-                            </Button>
-                          </>
-                        ) : (
-                          <span className="text-xs text-muted-foreground italic">
-                            {entry.status === "approved" ? "Approved" : "Rejected"}
-                          </span>
-                        )}
-                        <Button
-                          variant="outline"
-                          size="xs"
-                          onClick={() => setBanDialogOpen(true)}
-                        >
-                          Ban Pattern
-                        </Button>
-                      </div>
-                    </TableCell>
-                  </TableRow>
-                )
-              })}
-            </TableBody>
-          </Table>
+          {resolvedApprovals.length > 0 && (
+            <div className="space-y-4">
+              <h2 className="text-lg font-semibold">
+                {statusFilter === "all" ? "Resolved Approvals" : `${statusFilter.charAt(0).toUpperCase() + statusFilter.slice(1)} Approvals`} ({resolvedApprovals.length})
+              </h2>
+              <div className="space-y-2">
+                {resolvedApprovals.map((approval) => (
+                  <ResolvedApprovalItem key={approval.id} approval={approval} />
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
-
-      {/* Ban Pattern Dialog */}
-      <Dialog open={banDialogOpen} onOpenChange={setBanDialogOpen}>
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>Ban Command Pattern</DialogTitle>
-            <DialogDescription>
-              Create a rule to automatically block or approve matching commands.
-            </DialogDescription>
-          </DialogHeader>
-
-          <form onSubmit={handleBanPatternSubmit} className="space-y-4">
-            <div className="space-y-2">
-              <Label htmlFor="ban-pattern">Pattern</Label>
-              <Input
-                id="ban-pattern"
-                placeholder='e.g. "git push *"'
-                value={banPattern}
-                onChange={(e) => setBanPattern(e.target.value)}
-                required
-              />
-              <p className="text-xs text-muted-foreground">
-                Use <code className="rounded bg-muted px-1 py-0.5 text-[0.7rem]">*</code> as a wildcard to match any text.
-              </p>
-            </div>
-
-            <div className="space-y-2">
-              <Label>Action</Label>
-              <Select value={banAction} onValueChange={setBanAction}>
-                <SelectTrigger className="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="block">Block (auto-reject)</SelectItem>
-                  <SelectItem value="approve">Approve (auto-approve)</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-
-            <DialogFooter>
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => setBanDialogOpen(false)}
-              >
-                Cancel
-              </Button>
-              <Button
-                type="submit"
-                disabled={!banPattern.trim() || banPatternMutation.isPending}
-              >
-                {banPatternMutation.isPending && (
-                  <Loader2 className="size-4 animate-spin" />
-                )}
-                Save Pattern
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
     </div>
   )
 }

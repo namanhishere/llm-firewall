@@ -40,6 +40,10 @@ func (m *mockStore) InsertAuditLog(entry *types.AuditLog) error {
 	return m.err
 }
 
+func (m *mockStore) InsertSafetyEvent(event *types.SafetyEvent) error {
+	return m.err
+}
+
 func (m *mockStore) getEntries() []*types.AuditLog {
 	m.mu.Lock()
 	defer m.mu.Unlock()

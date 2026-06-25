@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 
 	"filippo.io/age"
@@ -59,8 +60,7 @@ func NewManager(masterPrivKeyPath string) (*Manager, error) {
 		return nil, fmt.Errorf("secrets: read master private key: %w", err)
 	}
 
-	privKeyStr := string(data)
-	// Derive public key from private key identity
+	privKeyStr := extractAgePrivateKey(string(data))
 	pubKey, err := pubKeyFromIdentity(privKeyStr)
 	if err != nil {
 		return nil, fmt.Errorf("secrets: derive public key: %w", err)
@@ -73,6 +73,17 @@ func NewManager(masterPrivKeyPath string) (*Manager, error) {
 		masterPrivKey: lb,
 		masterPubKey:  pubKey,
 	}, nil
+}
+
+func extractAgePrivateKey(fileContent string) string {
+	lines := strings.Split(fileContent, "\n")
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "AGE-SECRET-KEY-") {
+			return line
+		}
+	}
+	return strings.TrimSpace(fileContent)
 }
 
 // LoadKeyring reads and decrypts the age-encrypted keyring JSON file.
@@ -131,8 +142,15 @@ func (m *Manager) LoadKeyring(keyringPath string) error {
 // Resolve looks up an alias name and returns a copy of the decrypted real key bytes.
 // Returns an error if the alias is not found or disabled.
 func (m *Manager) Resolve(alias string) ([]byte, error) {
+	if m == nil {
+		return nil, fmt.Errorf("secrets: manager is nil")
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+
+	if m.aliases == nil {
+		return nil, fmt.Errorf("secrets: keyring not loaded")
+	}
 
 	entry, ok := m.aliases[alias]
 	if !ok {
@@ -152,11 +170,19 @@ func (m *Manager) Resolve(alias string) ([]byte, error) {
 // Mask resolves an alias and returns a masked representation of the real key.
 // Format: first 3 chars + "****" + last 4 chars. Short keys return "****".
 func (m *Manager) Mask(alias string) string {
-	key, err := m.Resolve(alias)
-	if err != nil {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	if m.aliases == nil {
 		return "****"
 	}
 
+	entry, ok := m.aliases[alias]
+	if !ok || !entry.enabled || entry.value == nil {
+		return "****"
+	}
+
+	key := entry.value.Bytes()
 	if len(key) <= 7 {
 		return "****"
 	}
@@ -247,6 +273,10 @@ func (m *Manager) ListAliases() []AliasInfo {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
+	if m.aliases == nil {
+		return []AliasInfo{}
+	}
+
 	result := make([]AliasInfo, 0, len(m.aliases))
 	for name, entry := range m.aliases {
 		ai := AliasInfo{
@@ -320,9 +350,17 @@ func (m *Manager) rewriteKeyring() error {
 }
 
 func pubKeyFromIdentity(privKeyStr string) (string, error) {
-	identity, err := age.ParseX25519Identity(privKeyStr)
+	normalized := privKeyStr
+	if strings.ToUpper(privKeyStr) != privKeyStr {
+		normalized = strings.ToUpper(privKeyStr)
+	}
+	identity, err := age.ParseX25519Identity(normalized)
 	if err != nil {
 		return "", fmt.Errorf("secrets: parse identity: %w", err)
 	}
 	return identity.Recipient().String(), nil
+}
+
+func DerivePublicKey(privKeyStr string) (string, error) {
+	return pubKeyFromIdentity(privKeyStr)
 }

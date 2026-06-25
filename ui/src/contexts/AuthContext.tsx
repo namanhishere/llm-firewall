@@ -21,12 +21,23 @@ interface JwtPayload {
   iat: number
 }
 
+interface SessionInfo {
+  session_id: string
+  expires_at: string
+  client_ip: string
+  user_agent: string
+  created_at: string
+}
+
 interface AuthContextValue {
   user: AuthUser | null
   isAuthenticated: boolean
   isLoading: boolean
-  login: (username: string, password: string) => Promise<void>
-  logout: () => void
+  mustChangePassword: boolean
+  login: (username: string, password: string) => Promise<{ mustChangePassword: boolean }>
+  logout: () => Promise<void>
+  changePassword: (oldPassword: string, newPassword: string) => Promise<void>
+  clearMustChangePassword: () => void
 }
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined)
@@ -57,38 +68,90 @@ function isTokenExpired(payload: JwtPayload): boolean {
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null)
   const [isLoading, setIsLoading] = useState(true)
+  const [mustChangePassword, setMustChangePassword] = useState(false)
 
-  // On mount, check for existing valid token
+  // On mount, check for existing session (cookie-based) or valid JWT token
   useEffect(() => {
-    const token = localStorage.getItem(AUTH_TOKEN_KEY)
-    if (token) {
-      const payload = decodeJwtPayload(token)
-      if (payload && !isTokenExpired(payload)) {
-        setUser({ username: payload.sub, isAdmin: payload.is_admin })
-      } else {
-        localStorage.removeItem(AUTH_TOKEN_KEY)
+    const checkSession = async () => {
+      try {
+        // First try cookie-based session
+        const response = await api.get<SessionInfo>("/api/auth/session")
+        const session = response.data
+        setUser({ username: session.session_id.split("-")[0], isAdmin: true })
+        setIsLoading(false)
+        return
+      } catch {
+        // Fall back to JWT token check
+        const token = localStorage.getItem(AUTH_TOKEN_KEY)
+        if (token) {
+          const payload = decodeJwtPayload(token)
+          if (payload && !isTokenExpired(payload)) {
+            setUser({ username: payload.sub, isAdmin: payload.is_admin })
+            setIsLoading(false)
+            return
+          } else {
+            localStorage.removeItem(AUTH_TOKEN_KEY)
+          }
+        }
+        setIsLoading(false)
       }
     }
-    setIsLoading(false)
+
+    checkSession()
   }, [])
 
-  const login = useCallback(async (username: string, password: string) => {
-    const response = await api.post<{ token: string }>("/api/auth/login", {
-      username,
-      password,
-    })
-    const { token } = response.data
-    localStorage.setItem(AUTH_TOKEN_KEY, token)
-    const payload = decodeJwtPayload(token)
-    if (payload) {
-      setUser({ username: payload.sub, isAdmin: payload.is_admin })
+  const login = useCallback(
+    async (username: string, password: string) => {
+      const response = await api.post<{
+        token: string
+        expires_at: string
+        must_change_password: boolean
+      }>("/api/auth/login", {
+        username,
+        password,
+      })
+      const { must_change_password } = response.data
+
+      // Store JWT token for migration fallback (even though we use cookies)
+      const token = response.data.token
+      if (token) {
+        localStorage.setItem(AUTH_TOKEN_KEY, token)
+      }
+
+      setUser({ username, isAdmin: true })
+      setMustChangePassword(must_change_password)
+
+      return { mustChangePassword: must_change_password }
+    },
+    [],
+  )
+
+  const logout = useCallback(async () => {
+    try {
+      await api.post("/api/auth/logout")
+    } catch {
+      // Continue with local cleanup even if API call fails
+    } finally {
+      localStorage.removeItem(AUTH_TOKEN_KEY)
+      setUser(null)
+      setMustChangePassword(false)
+      window.location.href = "/login"
     }
   }, [])
 
-  const logout = useCallback(() => {
-    localStorage.removeItem(AUTH_TOKEN_KEY)
-    setUser(null)
-    window.location.href = "/login"
+  const changePassword = useCallback(
+    async (oldPassword: string, newPassword: string) => {
+      await api.post("/api/auth/password/change", {
+        old_password: oldPassword,
+        new_password: newPassword,
+      })
+      setMustChangePassword(false)
+    },
+    [],
+  )
+
+  const clearMustChangePassword = useCallback(() => {
+    setMustChangePassword(false)
   }, [])
 
   const value = useMemo<AuthContextValue>(
@@ -96,10 +159,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       user,
       isAuthenticated: user !== null,
       isLoading,
+      mustChangePassword,
       login,
       logout,
+      changePassword,
+      clearMustChangePassword,
     }),
-    [user, isLoading, login, logout],
+    [user, isLoading, mustChangePassword, login, logout, changePassword, clearMustChangePassword],
   )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>

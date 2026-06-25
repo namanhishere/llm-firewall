@@ -17,6 +17,12 @@ var UserKey UserKeyType
 // IsAdminKey is the context key for the admin boolean flag.
 var IsAdminKey IsAdminKeyType
 
+// ProviderIDKeyType is the context key type for the provider ID.
+type ProviderIDKeyType struct{}
+
+// ProviderIDKey is the context key for the provider ID value.
+var ProviderIDKey ProviderIDKeyType
+
 // GetUser retrieves the authenticated user from the context.
 // Returns the user value and true if found, nil and false otherwise.
 func GetUser(ctx context.Context) (interface{}, bool) {

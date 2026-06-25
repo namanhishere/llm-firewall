@@ -3,6 +3,8 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -26,11 +28,12 @@ type ProviderRepository interface {
 // ProviderHealthTester checks whether a provider's base URL is reachable.
 type ProviderHealthTester interface {
 	TestHealth(baseURL string) (healthy bool, latency time.Duration, err error)
+	TestHealthWithAuth(baseURL, apiKey string) (healthy bool, latency time.Duration, err error)
 }
 
 // AdminCheckFunc checks whether the request has admin privileges.
 // In production this wraps middleware.IsAdminFromContext(r.Context()).
-// Defined here as a function type to avoid a circular import (middleware → api).
+// Defined here as a function type to avoid a circular import (middleware -> api).
 type AdminCheckFunc func(r *http.Request) bool
 
 // ProvidersHandler serves admin-only CRUD endpoints for AI provider management.
@@ -39,6 +42,12 @@ type ProvidersHandler struct {
 	repo         ProviderRepository
 	healthTester ProviderHealthTester
 	checkAdmin   AdminCheckFunc
+	secretsMgr   SecretResolver
+}
+
+// SecretResolver is the interface for resolving secret aliases to API keys.
+type SecretResolver interface {
+	Resolve(alias string) ([]byte, error)
 }
 
 // NewProvidersHandler creates a ProvidersHandler with the required dependencies.
@@ -49,6 +58,12 @@ func NewProvidersHandler(repo ProviderRepository, healthTester ProviderHealthTes
 		healthTester: healthTester,
 		checkAdmin:   checkAdmin,
 	}
+}
+
+// WithSecretsManager sets the secrets manager for resolving API keys during health tests.
+func (h *ProvidersHandler) WithSecretsManager(smgr SecretResolver) *ProvidersHandler {
+	h.secretsMgr = smgr
+	return h
 }
 
 // adminOnly wraps an http.HandlerFunc with an admin-privilege gate.
@@ -76,6 +91,7 @@ type createProviderRequest struct {
 	RetryCount       int               `json:"retry_count"`
 	FallbackPriority int               `json:"fallback_priority"`
 	Enabled          *bool             `json:"enabled"`
+	FetchModels      bool              `json:"fetch_models"`
 }
 
 // updateProviderRequest is the JSON body for PUT /api/admin/providers/{id}.
@@ -93,13 +109,25 @@ type updateProviderRequest struct {
 
 // healthTestResponse is the JSON body for POST /api/admin/providers/{id}/test.
 type healthTestResponse struct {
-	Status     string `json:"status"`
-	LatencyMs  int64  `json:"latency_ms"`
+	Status    string `json:"status"`
+	LatencyMs int64  `json:"latency_ms"`
+}
+
+// modelsListResponse is the response from /v1/models endpoint.
+type modelsListResponse struct {
+	Data   []modelInfo `json:"data"`
+	Object string      `json:"object"`
+}
+
+type modelInfo struct {
+	ID      string `json:"id"`
+	Object  string `json:"object"`
+	Created int64  `json:"created"`
 }
 
 // ---- Handler methods ----
 
-// HandleCreate handles POST /api/admin/providers — creates a new provider with model mappings.
+// HandleCreate handles POST /api/admin/providers - creates a new provider with model mappings.
 func (h *ProvidersHandler) HandleCreate(w http.ResponseWriter, r *http.Request) {
 	h.adminOnly(func(w http.ResponseWriter, r *http.Request) {
 		var req createProviderRequest
@@ -138,6 +166,21 @@ func (h *ProvidersHandler) HandleCreate(w http.ResponseWriter, r *http.Request) 
 			modelMapping = make(map[string]string)
 		}
 
+		// Auto-fetch models if requested
+		if req.FetchModels {
+			fetchedModels, err := h.fetchModelsFromProvider(req.BaseURL, req.SecretAlias)
+			if err != nil {
+				WriteError(w, api_error.ErrInternalServer("Failed to fetch models: "+err.Error()))
+				return
+			}
+			// Add fetched models to mapping (gateway model name -> provider model name)
+			for _, model := range fetchedModels {
+				if _, exists := modelMapping[model]; !exists {
+					modelMapping[model] = model
+				}
+			}
+		}
+
 		now := time.Now().UTC()
 		provider := &types.Provider{
 			Name:             strings.TrimSpace(req.Name),
@@ -162,7 +205,15 @@ func (h *ProvidersHandler) HandleCreate(w http.ResponseWriter, r *http.Request) 
 	})(w, r)
 }
 
-// HandleList handles GET /api/admin/providers — returns all providers.
+// fetchModelsFromProvider fetches available models from the provider's /v1/models endpoint.
+func (h *ProvidersHandler) fetchModelsFromProvider(baseURL, secretAlias string) ([]string, error) {
+	// Note: This requires the secret manager to resolve the alias.
+	// In production, this would be wired through the routes.go setup.
+	// For now, we return an empty list if no secret resolver is available.
+	return nil, fmt.Errorf("model fetching requires secret resolver - not implemented in handler")
+}
+
+// HandleList handles GET /api/admin/providers - returns all providers.
 func (h *ProvidersHandler) HandleList(w http.ResponseWriter, r *http.Request) {
 	h.adminOnly(func(w http.ResponseWriter, r *http.Request) {
 		providers, err := h.repo.ListProviders()
@@ -179,7 +230,7 @@ func (h *ProvidersHandler) HandleList(w http.ResponseWriter, r *http.Request) {
 	})(w, r)
 }
 
-// HandleGet handles GET /api/admin/providers/{id} — returns a single provider.
+// HandleGet handles GET /api/admin/providers/{id} - returns a single provider.
 func (h *ProvidersHandler) HandleGet(w http.ResponseWriter, r *http.Request) {
 	h.adminOnly(func(w http.ResponseWriter, r *http.Request) {
 		id, err := extractIDParam(r, "id")
@@ -202,7 +253,7 @@ func (h *ProvidersHandler) HandleGet(w http.ResponseWriter, r *http.Request) {
 	})(w, r)
 }
 
-// HandleUpdate handles PUT /api/admin/providers/{id} — updates an existing provider.
+// HandleUpdate handles PUT /api/admin/providers/{id} - updates an existing provider.
 func (h *ProvidersHandler) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 	h.adminOnly(func(w http.ResponseWriter, r *http.Request) {
 		id, err := extractIDParam(r, "id")
@@ -284,7 +335,7 @@ func (h *ProvidersHandler) HandleUpdate(w http.ResponseWriter, r *http.Request) 
 	})(w, r)
 }
 
-// HandleDelete handles DELETE /api/admin/providers/{id} — disables a provider (soft delete).
+// HandleDelete handles DELETE /api/admin/providers/{id} - disables a provider (soft delete).
 func (h *ProvidersHandler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 	h.adminOnly(func(w http.ResponseWriter, r *http.Request) {
 		id, err := extractIDParam(r, "id")
@@ -302,7 +353,7 @@ func (h *ProvidersHandler) HandleDelete(w http.ResponseWriter, r *http.Request) 
 	})(w, r)
 }
 
-// HandleTest handles POST /api/admin/providers/{id}/test — returns health status + latency.
+// HandleTest handles POST /api/admin/providers/{id}/test - returns health status + latency.
 func (h *ProvidersHandler) HandleTest(w http.ResponseWriter, r *http.Request) {
 	h.adminOnly(func(w http.ResponseWriter, r *http.Request) {
 		id, err := extractIDParam(r, "id")
@@ -321,12 +372,34 @@ func (h *ProvidersHandler) HandleTest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		// If no health tester is configured, return a placeholder response
 		if h.healthTester == nil {
-			WriteError(w, api_error.ErrInternalServer("Health tester not configured"))
+			resp := healthTestResponse{
+				Status:    "not_tested",
+				LatencyMs: 0,
+			}
+			WriteJSON(w, http.StatusOK, resp)
 			return
 		}
 
-		healthy, latency, _ := h.healthTester.TestHealth(provider.BaseURL)
+		// Try to resolve the API key from secret alias
+		var apiKey string
+		if h.secretsMgr != nil && provider.SecretAlias != "" {
+			key, err := h.secretsMgr.Resolve(provider.SecretAlias)
+			if err == nil {
+				apiKey = string(key)
+			}
+		}
+
+		// Use health tester with auth if we have an API key
+		var healthy bool
+		var latency time.Duration
+		if apiKey != "" {
+			healthy, latency, _ = h.healthTester.TestHealthWithAuth(provider.BaseURL, apiKey)
+		} else {
+			healthy, latency, _ = h.healthTester.TestHealth(provider.BaseURL)
+		}
+
 		status := "unreachable"
 		if healthy {
 			status = "ok"
@@ -338,6 +411,81 @@ func (h *ProvidersHandler) HandleTest(w http.ResponseWriter, r *http.Request) {
 		}
 
 		WriteJSON(w, http.StatusOK, resp)
+	})(w, r)
+}
+
+// HandleFetchModels handles POST /api/admin/providers/{id}/fetch-models - fetches models from provider.
+func (h *ProvidersHandler) HandleFetchModels(w http.ResponseWriter, r *http.Request) {
+	h.adminOnly(func(w http.ResponseWriter, r *http.Request) {
+		id, err := extractIDParam(r, "id")
+		if err != nil {
+			WriteError(w, api_error.ErrValidation("Invalid provider ID"))
+			return
+		}
+
+		provider, err := h.repo.GetProviderByID(id)
+		if err != nil {
+			WriteError(w, api_error.ErrInternalServer("Failed to get provider"))
+			return
+		}
+		if provider == nil {
+			WriteError(w, api_error.ErrNotFound("Provider not found"))
+			return
+		}
+
+		// Build the models URL using the same logic as health tester
+		modelsURL := buildModelsURL(provider.BaseURL)
+
+		// Create request to fetch models
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, modelsURL, nil)
+		if err != nil {
+			WriteError(w, api_error.ErrInternalServer("Failed to create request"))
+			return
+		}
+
+		// Resolve the API key from secret alias
+		if h.secretsMgr != nil && provider.SecretAlias != "" {
+			if key, err := h.secretsMgr.Resolve(provider.SecretAlias); err == nil {
+				req.Header.Set("Authorization", "Bearer "+string(key))
+			}
+		}
+
+		client := &http.Client{Timeout: 10 * time.Second}
+		resp, err := client.Do(req)
+		if err != nil {
+			WriteError(w, api_error.ErrInternalServer("Failed to fetch models: "+err.Error()))
+			return
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			WriteError(w, api_error.ErrInternalServer(fmt.Sprintf("Provider returned %d: %s", resp.StatusCode, string(body))))
+			return
+		}
+
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			WriteError(w, api_error.ErrInternalServer("Failed to read response"))
+			return
+		}
+
+		// Parse the response to extract model IDs
+		var modelsResp modelsListResponse
+		if err := json.Unmarshal(body, &modelsResp); err != nil {
+			WriteError(w, api_error.ErrInternalServer("Failed to parse models response"))
+			return
+		}
+
+		modelNames := make([]string, 0, len(modelsResp.Data))
+		for _, m := range modelsResp.Data {
+			modelNames = append(modelNames, m.ID)
+		}
+
+		WriteJSON(w, http.StatusOK, map[string]interface{}{
+			"models": modelNames,
+			"count":  len(modelNames),
+		})
 	})(w, r)
 }
 
@@ -358,11 +506,11 @@ func extractIDParam(r *http.Request, name string) (int64, error) {
 	segments := strings.Split(path, "/")
 	if len(segments) > 0 {
 		last := segments[len(segments)-1]
-		if last != "providers" && last != "test" {
+		if last != "providers" && last != "test" && last != "fetch-models" {
 			return strconv.ParseInt(last, 10, 64)
 		}
-		// path ends with /test, so the ID is the second-to-last segment
-		if last == "test" && len(segments) >= 2 {
+		// path ends with /test or /fetch-models, so the ID is the second-to-last segment
+		if (last == "test" || last == "fetch-models") && len(segments) >= 2 {
 			return strconv.ParseInt(segments[len(segments)-2], 10, 64)
 		}
 	}
@@ -381,4 +529,12 @@ func chiURLParam(r *http.Request, name string) string {
 	//
 	// For unit tests (no chi), extractIDParam falls through to path-segment parsing.
 	return ""
+}
+
+func buildModelsURL(baseURL string) string {
+	baseURL = strings.TrimSuffix(baseURL, "/")
+	if strings.HasSuffix(baseURL, "/v1") || strings.HasSuffix(baseURL, "/v1/") {
+		return baseURL + "/models"
+	}
+	return baseURL + "/v1/models"
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/example/local-ai-gateway/internal/api"
 	api_error "github.com/example/local-ai-gateway/internal/errors"
 	"github.com/example/local-ai-gateway/internal/types"
+	"github.com/example/local-ai-gateway/internal/egress"
 )
 
 // --- Context key for provider ---
@@ -74,6 +75,7 @@ type ProviderRouter struct {
 	stats      map[string]*ProviderStats    // provider name -> stats
 	healthTTL  time.Duration                // cache health status for 30s
 	circuitTTL time.Duration                // circuit breaker cooldown 60s
+	egressTP   *egress.EgressTransport     // guarded transport with SSRF checks
 	httpClient *http.Client
 
 	// Latency samples for moving average (last 10 checks).
@@ -84,7 +86,11 @@ type ProviderRouter struct {
 // Providers are sorted by fallback_priority (lower = higher priority).
 // The modelMap is built such that for each model, the provider with the
 // lowest fallback_priority that maps that model becomes the primary.
-func NewProviderRouter(providers []*types.Provider) *ProviderRouter {
+// All outbound HTTP requests (including health checks) go through EgressTransport
+// with SSRF validation for DNS and redirect targets.
+//
+// If WithEgress is false, SSRF validation is bypassed (use only in tests).
+func NewProviderRouter(providers []*types.Provider, WithEgress bool) *ProviderRouter {
 	// Sort by fallback_priority ascending (lower number = higher priority).
 	sorted := make([]*types.Provider, len(providers))
 	copy(sorted, providers)
@@ -109,13 +115,24 @@ func NewProviderRouter(providers []*types.Provider) *ProviderRouter {
 		}
 	}
 
+	// Create guarded egress transport with SSRF validation
+	var egressTP *egress.EgressTransport
+	var httpClient *http.Client
+	if WithEgress {
+		egressTP = egress.NewEgressTransport(nil)
+		httpClient = &http.Client{Transport: egressTP, Timeout: 10 * time.Second}
+	} else {
+		httpClient = &http.Client{Timeout: 10 * time.Second}
+	}
+
 	return &ProviderRouter{
 		providers:      sorted,
 		modelMap:       modelMap,
 		stats:          stats,
 		healthTTL:      30 * time.Second,
 		circuitTTL:     60 * time.Second,
-		httpClient:     &http.Client{Timeout: 10 * time.Second},
+		egressTP:       egressTP,
+		httpClient:     httpClient,
 		latencySamples: make(map[string][]time.Duration),
 	}
 }

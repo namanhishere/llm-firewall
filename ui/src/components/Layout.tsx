@@ -10,6 +10,8 @@ import {
   AlertTriangle,
   Menu,
   LogOut,
+  Clock,
+  Settings,
 } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { useAuth } from "@/contexts/AuthContext"
@@ -36,6 +38,8 @@ const navItems: NavItem[] = [
   { to: "/logs", label: "Logs", icon: ScrollText },
   { to: "/approvals", label: "Approvals", icon: CheckCircle },
   { to: "/kill-switch", label: "Kill Switch", icon: AlertTriangle },
+  { to: "/sessions", label: "Sessions", icon: Clock },
+  { to: "/settings", label: "Settings", icon: Settings },
 ]
 
 const routeTitles: Record<string, string> = {
@@ -46,6 +50,8 @@ const routeTitles: Record<string, string> = {
   "/logs": "Logs",
   "/approvals": "Approvals",
   "/kill-switch": "Kill Switch",
+  "/sessions": "Sessions",
+  "/settings": "Settings",
 }
 
 function SidebarContent({ onNavClick }: { onNavClick?: () => void }) {

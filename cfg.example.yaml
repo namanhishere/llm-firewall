@@ -1,10 +1,21 @@
 # Local AI Gateway Example Configuration
 # Copy to cfg.yaml and customize for your deployment.
 # cfg.yaml is git-ignored and may contain secrets.
+#
+# SECURITY NOTE: All security.*, admin_auth.*, sandbox.*, egress.*, and
+# kill_switch.* keys are FILE-ONLY. They cannot be overridden at runtime.
+# The only runtime-overridable key is kill_switch.state (hot-reload via Watch).
 
 server:
   host: "127.0.0.1"
   port: 8080
+  # Whether the server runs behind TLS (HTTPS).
+  # When true, session cookies are set with Secure flag (browsers will
+  # only send them over HTTPS). Set to true when behind a reverse proxy
+  # that terminates TLS (nginx, Caddy, etc.).
+  # When false or omitted, cookies omit Secure (required for plain HTTP).
+  # Default: false
+  tls: false
 
 database:
   path: "data/gateway.db"
@@ -18,3 +29,123 @@ bootstrap:
   # Initial admin bootstrap token. Set via GATEWAY_BOOTSTRAP_TOKEN env var.
   # Used to create the first admin user on startup.
   token: ""
+
+# ---------------------------------------------------------------------------
+# Security / DLP
+# ---------------------------------------------------------------------------
+# Controls the prompt firewall, secret detection, and data-loss-prevention.
+#
+# RUNTIME-OVERRIDABLE: none (file-only – requires server restart to change)
+security:
+  # How the firewall reacts to a detected violation.
+  #   block     – reject the request with 400 + command_blocked / prompt_blocked
+  #   redact    – strip matched content and proceed (not recommended for prod)
+  #   log_only  – log only, continue (ONLY for local dev, never in production)
+  # SECURE DEFAULT: block
+  dlp_mode: "block"
+
+  # Rolling window (seconds) for the sliding-window token quota counter.
+  # Must be > 0. SECURE DEFAULT: 60
+  rolling_window_seconds: 60
+
+  # When false (secure default), the gateway refuses to boot if security config
+  # is missing or ambiguous. Set to true ONLY when running with --dev.
+  # NEVER set to true in production.
+  allow_dev_fallback: false
+
+  # Block requests that embed raw provider keys (sk-ant-*, sk-*, etc.) in the prompt.
+  # SECURE DEFAULT: false (block them)
+  allow_inline_secrets: false
+
+  # Block commands that read environment variables (printenv, $VAR, etc.).
+  # SECURE DEFAULT: false (block them)
+  allow_env_access: false
+
+# ---------------------------------------------------------------------------
+# Admin Auth
+# ---------------------------------------------------------------------------
+# JWT signing configuration for the admin dashboard.
+#
+# RUNTIME-OVERRIDABLE: none (file-only – requires server restart to change)
+admin_auth:
+  # Inline JWT signing secret (HS256). NOT recommended for production –
+  # use jwt_key_path instead to keep the secret off-disk in cfg.yaml.
+  # Ignored when jwt_key_path is set.
+  jwt_secret: ""
+
+  # Path to a file whose first line is the JWT signing secret.
+  # Recommended for production: store the secret outside cfg.yaml.
+  # Example: echo -n "your-256-bit-secret" > /etc/gateway/jwt.key
+  jwt_key_path: ""
+
+  # JWT expiry in hours. Must be > 0. SECURE DEFAULT: 24
+  jwt_expiry_hours: 24
+
+  # Require MFA for admin login (reserved – not yet implemented).
+  require_mfa: false
+
+# ---------------------------------------------------------------------------
+# Sandbox / Command Safety
+# ---------------------------------------------------------------------------
+# Defaults applied to newly created users.
+#
+# RUNTIME-OVERRIDABLE: none (file-only – requires server restart to change)
+sandbox:
+  # Default permission level for new users:
+  #   0 = Low    (read-only commands only: ls, cat, grep, etc.)
+  #   1 = Medium (includes npm install, pip, curl, etc.)
+  #   2 = High   (includes docker, git push, chmod, etc.)
+  #   3 = Full   (all commands allowed – use with caution)
+  # SECURE DEFAULT: 0
+  default_permission_level: 0
+
+  # Allow sudo / privilege escalation commands.
+  # SECURE DEFAULT: false
+  allow_sudo: false
+
+  # Allow docker / container management commands.
+  # SECURE DEFAULT: false
+  allow_docker: false
+
+# ---------------------------------------------------------------------------
+# Egress Controls
+# ---------------------------------------------------------------------------
+# Outbound request filtering (provider calls from gateway to upstream LLMs).
+#
+# RUNTIME-OVERRIDABLE: none (file-only – requires server restart to change)
+egress:
+  # Block requests to Tor exit node destinations.
+  # SECURE DEFAULT: true
+  block_tor: true
+
+  # Block requests routed through user-supplied proxy headers (X-Forwarded-*, etc.).
+  # SECURE DEFAULT: true
+  block_custom_proxy: true
+
+  # Comma-separated allowlist of destination domains / CIDRs for upstream LLM calls.
+  # If empty, no restriction is applied (ALL destinations allowed).
+  # Example: "api.anthropic.com,api.openai.com"
+  # SECURE DEFAULT: "" (no restriction – restrict to your known providers in prod)
+  allowed_domains: ""
+
+# ---------------------------------------------------------------------------
+# Kill Switch Defaults
+# ---------------------------------------------------------------------------
+# Global emergency kill-switch state applied at boot.
+#
+# RUNTIME-OVERRIDABLE KEYS: state (hot-reloadable via Watch)
+# FILE-ONLY KEYS: reason, created_by (set once at boot, never updated by runtime changes)
+kill_switch:
+  # Initial global state:
+  #   normal            – all requests allowed
+  #   readonly          – only non-tool-use requests allowed
+  #   blocked           – all upstream requests rejected (503)
+  #   commands_disabled – tool_use blocks rejected, plain chat allowed
+  # SECURE DEFAULT: normal
+  state: "normal"
+
+  # Human-readable reason (set at boot; not updated by runtime state changes).
+  reason: ""
+
+  # Admin username who set the initial reason (immutable after boot).
+  created_by: ""

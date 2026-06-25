@@ -23,6 +23,7 @@ type Redactor interface {
 // Implementations may write to SQLite, a file, or a remote collector.
 type AuditStore interface {
 	InsertAuditLog(entry *types.AuditLog) error
+	InsertSafetyEvent(event *types.SafetyEvent) error
 }
 
 // AuditLogger provides fire-and-forget audit event logging.
@@ -50,10 +51,8 @@ func NewAuditLogger(store AuditStore, redactor Redactor) *AuditLogger {
 func (l *AuditLogger) Log(ctx context.Context, action string, target string, details map[string]interface{}) {
 	actor := extractActor(ctx)
 
-	// Serialize details to JSON.
 	detailsJSON, _ := json.Marshal(details)
 
-	// Redact only if we have a redactor and non-empty bytes.
 	if l.redactor != nil && len(detailsJSON) > 0 {
 		detailsJSON = l.redactor.Redact(detailsJSON)
 	}
@@ -66,7 +65,6 @@ func (l *AuditLogger) Log(ctx context.Context, action string, target string, det
 		CreatedAt: time.Now().UTC(),
 	}
 
-	// Fire-and-forget: write in background goroutine.
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -75,6 +73,33 @@ func (l *AuditLogger) Log(ctx context.Context, action string, target string, det
 		}()
 		if err := l.store.InsertAuditLog(entry); err != nil {
 			log.Printf("[audit] failed to write audit log: %v", err)
+		}
+	}()
+}
+
+// LogSafetyEvent records a safety event asynchronously with only redacted content.
+func (l *AuditLogger) LogSafetyEvent(ctx context.Context, eventType, description string, userID int64, stage, action string, matchedPatterns []string, redactedPreview string) {
+	event := &types.SafetyEvent{
+		EventType:       eventType,
+		Description:     description,
+		UserID:          userID,
+		Stage:           stage,
+		Action:          action,
+		MatchedPatterns: matchedPatterns,
+		RedactedPreview: redactedPreview,
+		CreatedAt:       time.Now().UTC(),
+	}
+
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[audit] panic writing safety event: %v", r)
+			}
+		}()
+		if l.store != nil {
+			if err := l.store.InsertSafetyEvent(event); err != nil {
+				log.Printf("[audit] failed to write safety event: %v", err)
+			}
 		}
 	}()
 }

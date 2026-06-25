@@ -10,27 +10,80 @@ import (
 	"database/sql"
 )
 
-const createAdminUser = `-- name: CreateAdminUser :exec
+const approveCommandApproval = `-- name: ApproveCommandApproval :exec
+UPDATE command_approvals
+SET status = 'approved', approved_by = ?1, resolved_at = datetime('now'), decision_reason = ?2
+WHERE id = ?3 AND status = 'pending'
+`
 
-INSERT INTO admin_users (username, password_hash)
-VALUES (?1, ?2)
+type ApproveCommandApprovalParams struct {
+	ApprovedBy     string
+	DecisionReason string
+	ID             int64
+}
+
+func (q *Queries) ApproveCommandApproval(ctx context.Context, arg ApproveCommandApprovalParams) error {
+	_, err := q.db.ExecContext(ctx, approveCommandApproval, arg.ApprovedBy, arg.DecisionReason, arg.ID)
+	return err
+}
+
+const createAdminSession = `-- name: CreateAdminSession :exec
+INSERT INTO admin_sessions (id, admin_user_id, refresh_token_hash, csrf_secret_hash, expires_at, client_ip, user_agent)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+`
+
+type CreateAdminSessionParams struct {
+	ID               string
+	AdminUserID       int64
+	RefreshTokenHash string
+	CsrfSecretHash   string
+	ExpiresAt        string
+	ClientIp         string
+	UserAgent        string
+}
+
+func (q *Queries) CreateAdminSession(ctx context.Context, arg CreateAdminSessionParams) error {
+	_, err := q.db.ExecContext(ctx, createAdminSession,
+		arg.ID,
+		arg.AdminUserID,
+		arg.RefreshTokenHash,
+		arg.CsrfSecretHash,
+		arg.ExpiresAt,
+		arg.ClientIp,
+		arg.UserAgent,
+	)
+	return err
+}
+
+const createAdminUser = `-- name: CreateAdminUser :exec
+INSERT INTO admin_users (username, password_hash, must_change_password, failed_login_count, locked_until, last_login_at, password_changed_at)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
 `
 
 type CreateAdminUserParams struct {
-	Username     string
-	PasswordHash string
+	Username           string
+	PasswordHash       string
+	MustChangePassword int64
+	FailedLoginCount   int64
+	LockedUntil        sql.NullString
+	LastLoginAt        sql.NullString
+	PasswordChangedAt  sql.NullString
 }
 
-// ==============================================================================
-// Admin Users
-// ==============================================================================
 func (q *Queries) CreateAdminUser(ctx context.Context, arg CreateAdminUserParams) error {
-	_, err := q.db.ExecContext(ctx, createAdminUser, arg.Username, arg.PasswordHash)
+	_, err := q.db.ExecContext(ctx, createAdminUser,
+		arg.Username,
+		arg.PasswordHash,
+		arg.MustChangePassword,
+		arg.FailedLoginCount,
+		arg.LockedUntil,
+		arg.LastLoginAt,
+		arg.PasswordChangedAt,
+	)
 	return err
 }
 
 const createModelMapping = `-- name: CreateModelMapping :exec
-
 INSERT INTO model_mappings (model_name, provider_id, provider_model_name)
 VALUES (?1, ?2, ?3)
 `
@@ -41,16 +94,12 @@ type CreateModelMappingParams struct {
 	ProviderModelName string
 }
 
-// ==============================================================================
-// Model Mappings
-// ==============================================================================
 func (q *Queries) CreateModelMapping(ctx context.Context, arg CreateModelMappingParams) error {
 	_, err := q.db.ExecContext(ctx, createModelMapping, arg.ModelName, arg.ProviderID, arg.ProviderModelName)
 	return err
 }
 
 const createProvider = `-- name: CreateProvider :exec
-
 INSERT INTO providers (name, base_url, protocol_type, secret_alias, enabled, model_mapping, timeout_ms, retry_policy, fallback_priority)
 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
 `
@@ -67,9 +116,6 @@ type CreateProviderParams struct {
 	FallbackPriority int64
 }
 
-// ==============================================================================
-// Providers
-// ==============================================================================
 func (q *Queries) CreateProvider(ctx context.Context, arg CreateProviderParams) error {
 	_, err := q.db.ExecContext(ctx, createProvider,
 		arg.Name,
@@ -86,7 +132,6 @@ func (q *Queries) CreateProvider(ctx context.Context, arg CreateProviderParams) 
 }
 
 const createSecretAlias = `-- name: CreateSecretAlias :exec
-
 INSERT INTO secret_aliases (alias_name, encrypted_value, age_public_key, enabled)
 VALUES (?1, ?2, ?3, ?4)
 `
@@ -98,9 +143,6 @@ type CreateSecretAliasParams struct {
 	Enabled        int64
 }
 
-// ==============================================================================
-// Secret Aliases
-// ==============================================================================
 func (q *Queries) CreateSecretAlias(ctx context.Context, arg CreateSecretAliasParams) error {
 	_, err := q.db.ExecContext(ctx, createSecretAlias,
 		arg.AliasName,
@@ -112,7 +154,6 @@ func (q *Queries) CreateSecretAlias(ctx context.Context, arg CreateSecretAliasPa
 }
 
 const createUser = `-- name: CreateUser :exec
-
 INSERT INTO users (username, internal_user_id, api_token_hash, allowed_providers, allowed_models, daily_token_quota, monthly_token_quota, command_permission_level, enabled)
 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
 `
@@ -129,9 +170,6 @@ type CreateUserParams struct {
 	Enabled                int64
 }
 
-// ==============================================================================
-// Users
-// ==============================================================================
 func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) error {
 	_, err := q.db.ExecContext(ctx, createUser,
 		arg.Username,
@@ -183,6 +221,83 @@ func (q *Queries) DisableSecretAlias(ctx context.Context, id int64) error {
 	return err
 }
 
+const expireAdminSessions = `-- name: ExpireAdminSessions :exec
+UPDATE admin_sessions SET revoked_at = datetime('now') WHERE revoked_at IS NULL AND expires_at <= datetime('now')
+`
+
+func (q *Queries) ExpireAdminSessions(ctx context.Context) error {
+	_, err := q.db.ExecContext(ctx, expireAdminSessions)
+	return err
+}
+
+const expireCommandApproval = `-- name: ExpireCommandApproval :exec
+UPDATE command_approvals
+SET status = 'expired', resolved_at = datetime('now'), decision_reason = 'Auto-expired: approval window elapsed'
+WHERE id = ?1 AND status = 'pending'
+`
+
+func (q *Queries) ExpireCommandApproval(ctx context.Context, id int64) error {
+	_, err := q.db.ExecContext(ctx, expireCommandApproval, id)
+	return err
+}
+
+const expirePendingCommandApprovals = `-- name: ExpirePendingCommandApprovals :exec
+UPDATE command_approvals
+SET status = 'expired', resolved_at = datetime('now'), decision_reason = 'Auto-expired: approval window elapsed'
+WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at <= datetime('now')
+`
+
+func (q *Queries) ExpirePendingCommandApprovals(ctx context.Context) error {
+	_, err := q.db.ExecContext(ctx, expirePendingCommandApprovals)
+	return err
+}
+
+const exportAuditLogs = `-- name: ExportAuditLogs :many
+SELECT id, actor, "action", target, details, prev_hash, record_hash, chain_version, request_id, actor_type, created_at FROM audit_logs
+WHERE created_at >= ?1 AND created_at <= ?2
+ORDER BY id ASC
+`
+
+type ExportAuditLogsParams struct {
+	StartTime string
+	EndTime   string
+}
+
+func (q *Queries) ExportAuditLogs(ctx context.Context, arg ExportAuditLogsParams) ([]AuditLog, error) {
+	rows, err := q.db.QueryContext(ctx, exportAuditLogs, arg.StartTime, arg.EndTime)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []AuditLog
+	for rows.Next() {
+		var i AuditLog
+		if err := rows.Scan(
+			&i.ID,
+			&i.Actor,
+			&i.Action,
+			&i.Target,
+			&i.Details,
+			&i.PrevHash,
+			&i.RecordHash,
+			&i.ChainVersion,
+			&i.RequestID,
+			&i.ActorType,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const getActiveUserCount = `-- name: GetActiveUserCount :one
 SELECT COUNT(DISTINCT user_id) AS count FROM requests
 `
@@ -195,7 +310,7 @@ func (q *Queries) GetActiveUserCount(ctx context.Context) (int64, error) {
 }
 
 const getAdminByUsername = `-- name: GetAdminByUsername :one
-SELECT id, username, password_hash, created_at FROM admin_users WHERE username = ?1
+SELECT id, username, password_hash, must_change_password, failed_login_count, locked_until, last_login_at, password_changed_at, created_at FROM admin_users WHERE username = ?1
 `
 
 func (q *Queries) GetAdminByUsername(ctx context.Context, username string) (AdminUser, error) {
@@ -205,6 +320,76 @@ func (q *Queries) GetAdminByUsername(ctx context.Context, username string) (Admi
 		&i.ID,
 		&i.Username,
 		&i.PasswordHash,
+		&i.MustChangePassword,
+		&i.FailedLoginCount,
+		&i.LockedUntil,
+		&i.LastLoginAt,
+		&i.PasswordChangedAt,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const getAdminByID = `-- name: GetAdminByID :one
+SELECT id, username, password_hash, must_change_password, failed_login_count, locked_until, last_login_at, password_changed_at, created_at FROM admin_users WHERE id = ?1
+`
+
+func (q *Queries) GetAdminByID(ctx context.Context, id int64) (AdminUser, error) {
+	row := q.db.QueryRowContext(ctx, getAdminByID, id)
+	var i AdminUser
+	err := row.Scan(
+		&i.ID,
+		&i.Username,
+		&i.PasswordHash,
+		&i.MustChangePassword,
+		&i.FailedLoginCount,
+		&i.LockedUntil,
+		&i.LastLoginAt,
+		&i.PasswordChangedAt,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const getAdminSessionByID = `-- name: GetAdminSessionByID :one
+SELECT id, admin_user_id, refresh_token_hash, csrf_secret_hash, expires_at, revoked_at, last_seen_at, client_ip, user_agent, created_at FROM admin_sessions WHERE id = ?1
+`
+
+func (q *Queries) GetAdminSessionByID(ctx context.Context, id string) (AdminSession, error) {
+	row := q.db.QueryRowContext(ctx, getAdminSessionByID, id)
+	var i AdminSession
+	err := row.Scan(
+		&i.ID,
+		&i.AdminUserID,
+		&i.RefreshTokenHash,
+		&i.CsrfSecretHash,
+		&i.ExpiresAt,
+		&i.RevokedAt,
+		&i.LastSeenAt,
+		&i.ClientIp,
+		&i.UserAgent,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const getAdminSessionByRefreshHash = `-- name: GetAdminSessionByRefreshHash :one
+SELECT id, admin_user_id, refresh_token_hash, csrf_secret_hash, expires_at, revoked_at, last_seen_at, client_ip, user_agent, created_at FROM admin_sessions WHERE refresh_token_hash = ?1
+`
+
+func (q *Queries) GetAdminSessionByRefreshHash(ctx context.Context, refreshTokenHash string) (AdminSession, error) {
+	row := q.db.QueryRowContext(ctx, getAdminSessionByRefreshHash, refreshTokenHash)
+	var i AdminSession
+	err := row.Scan(
+		&i.ID,
+		&i.AdminUserID,
+		&i.RefreshTokenHash,
+		&i.CsrfSecretHash,
+		&i.ExpiresAt,
+		&i.RevokedAt,
+		&i.LastSeenAt,
+		&i.ClientIp,
+		&i.UserAgent,
 		&i.CreatedAt,
 	)
 	return i, err
@@ -222,7 +407,7 @@ func (q *Queries) GetAvgLatency(ctx context.Context) (interface{}, error) {
 }
 
 const getCommandApprovalByCheckID = `-- name: GetCommandApprovalByCheckID :one
-SELECT id, command_check_id, status, approved_by, created_at FROM command_approvals WHERE command_check_id = ?1
+SELECT id, command_check_id, status, approved_by, source, tool_name, redacted_payload, policy_decision, expires_at, resolved_at, decision_reason, created_at FROM command_approvals WHERE command_check_id = ?1
 `
 
 func (q *Queries) GetCommandApprovalByCheckID(ctx context.Context, commandCheckID int64) (CommandApproval, error) {
@@ -233,6 +418,37 @@ func (q *Queries) GetCommandApprovalByCheckID(ctx context.Context, commandCheckI
 		&i.CommandCheckID,
 		&i.Status,
 		&i.ApprovedBy,
+		&i.Source,
+		&i.ToolName,
+		&i.RedactedPayload,
+		&i.PolicyDecision,
+		&i.ExpiresAt,
+		&i.ResolvedAt,
+		&i.DecisionReason,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const getCommandApprovalByID = `-- name: GetCommandApprovalByID :one
+SELECT id, command_check_id, status, approved_by, source, tool_name, redacted_payload, policy_decision, expires_at, resolved_at, decision_reason, created_at FROM command_approvals WHERE id = ?1
+`
+
+func (q *Queries) GetCommandApprovalByID(ctx context.Context, id int64) (CommandApproval, error) {
+	row := q.db.QueryRowContext(ctx, getCommandApprovalByID, id)
+	var i CommandApproval
+	err := row.Scan(
+		&i.ID,
+		&i.CommandCheckID,
+		&i.Status,
+		&i.ApprovedBy,
+		&i.Source,
+		&i.ToolName,
+		&i.RedactedPayload,
+		&i.PolicyDecision,
+		&i.ExpiresAt,
+		&i.ResolvedAt,
+		&i.DecisionReason,
 		&i.CreatedAt,
 	)
 	return i, err
@@ -311,6 +527,29 @@ func (q *Queries) GetErrorRate(ctx context.Context) (interface{}, error) {
 	var error_rate interface{}
 	err := row.Scan(&error_rate)
 	return error_rate, err
+}
+
+const getLastAuditLog = `-- name: GetLastAuditLog :one
+SELECT id, actor, "action", target, details, prev_hash, record_hash, chain_version, request_id, actor_type, created_at FROM audit_logs ORDER BY id DESC LIMIT 1
+`
+
+func (q *Queries) GetLastAuditLog(ctx context.Context) (AuditLog, error) {
+	row := q.db.QueryRowContext(ctx, getLastAuditLog)
+	var i AuditLog
+	err := row.Scan(
+		&i.ID,
+		&i.Actor,
+		&i.Action,
+		&i.Target,
+		&i.Details,
+		&i.PrevHash,
+		&i.RecordHash,
+		&i.ChainVersion,
+		&i.RequestID,
+		&i.ActorType,
+		&i.CreatedAt,
+	)
+	return i, err
 }
 
 const getModelMapping = `-- name: GetModelMapping :one
@@ -461,18 +700,35 @@ func (q *Queries) GetRequestByID(ctx context.Context, id int64) (Request, error)
 }
 
 const getRequestCount = `-- name: GetRequestCount :one
-
 SELECT COUNT(*) AS count FROM requests
 `
 
-// ==============================================================================
-// Dashboard Stats
-// ==============================================================================
 func (q *Queries) GetRequestCount(ctx context.Context) (int64, error) {
 	row := q.db.QueryRowContext(ctx, getRequestCount)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
+}
+
+const getSafetyEventByID = `-- name: GetSafetyEventByID :one
+SELECT id, event_type, description, user_id, stage, "action", matched_patterns, redacted_preview, created_at FROM safety_events WHERE id = ?1
+`
+
+func (q *Queries) GetSafetyEventByID(ctx context.Context, id int64) (SafetyEvent, error) {
+	row := q.db.QueryRowContext(ctx, getSafetyEventByID, id)
+	var i SafetyEvent
+	err := row.Scan(
+		&i.ID,
+		&i.EventType,
+		&i.Description,
+		&i.UserID,
+		&i.Stage,
+		&i.Action,
+		&i.MatchedPatterns,
+		&i.RedactedPreview,
+		&i.CreatedAt,
+	)
+	return i, err
 }
 
 const getSecretAlias = `-- name: GetSecretAlias :one
@@ -597,53 +853,70 @@ func (q *Queries) GetUserByUsername(ctx context.Context, username string) (User,
 }
 
 const insertAuditLog = `-- name: InsertAuditLog :exec
-
-INSERT INTO audit_logs (actor, action, target, details)
-VALUES (?1, ?2, ?3, ?4)
+INSERT INTO audit_logs (actor, action, target, details, prev_hash, record_hash, chain_version, request_id, actor_type)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
 `
 
 type InsertAuditLogParams struct {
-	Actor   string
-	Action  string
-	Target  string
-	Details string
+	Actor        string
+	Action       string
+	Target       string
+	Details      string
+	PrevHash     string
+	RecordHash   string
+	ChainVersion int64
+	RequestID    string
+	ActorType    string
 }
 
-// ==============================================================================
-// Audit Logs
-// ==============================================================================
 func (q *Queries) InsertAuditLog(ctx context.Context, arg InsertAuditLogParams) error {
 	_, err := q.db.ExecContext(ctx, insertAuditLog,
 		arg.Actor,
 		arg.Action,
 		arg.Target,
 		arg.Details,
+		arg.PrevHash,
+		arg.RecordHash,
+		arg.ChainVersion,
+		arg.RequestID,
+		arg.ActorType,
 	)
 	return err
 }
 
 const insertCommandApproval = `-- name: InsertCommandApproval :exec
-
-INSERT INTO command_approvals (command_check_id, status, approved_by)
-VALUES (?1, ?2, ?3)
+INSERT INTO command_approvals (command_check_id, status, approved_by, source, tool_name, redacted_payload, policy_decision, expires_at, decision_reason)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
 `
 
 type InsertCommandApprovalParams struct {
-	CommandCheckID int64
-	Status         string
-	ApprovedBy     sql.NullString
+	CommandCheckID  int64
+	Status          string
+	ApprovedBy      sql.NullString
+	Source          string
+	ToolName        string
+	RedactedPayload string
+	PolicyDecision  string
+	ExpiresAt       sql.NullString
+	DecisionReason  string
 }
 
-// ==============================================================================
-// Command Approvals
-// ==============================================================================
 func (q *Queries) InsertCommandApproval(ctx context.Context, arg InsertCommandApprovalParams) error {
-	_, err := q.db.ExecContext(ctx, insertCommandApproval, arg.CommandCheckID, arg.Status, arg.ApprovedBy)
+	_, err := q.db.ExecContext(ctx, insertCommandApproval,
+		arg.CommandCheckID,
+		arg.Status,
+		arg.ApprovedBy,
+		arg.Source,
+		arg.ToolName,
+		arg.RedactedPayload,
+		arg.PolicyDecision,
+		arg.ExpiresAt,
+		arg.DecisionReason,
+	)
 	return err
 }
 
 const insertCommandCheck = `-- name: InsertCommandCheck :exec
-
 INSERT INTO command_checks (user_id, command_text, risk_level, decision, reason)
 VALUES (?1, ?2, ?3, ?4, ?5)
 `
@@ -656,9 +929,6 @@ type InsertCommandCheckParams struct {
 	Reason      string
 }
 
-// ==============================================================================
-// Command Checks
-// ==============================================================================
 func (q *Queries) InsertCommandCheck(ctx context.Context, arg InsertCommandCheckParams) error {
 	_, err := q.db.ExecContext(ctx, insertCommandCheck,
 		arg.UserID,
@@ -671,7 +941,6 @@ func (q *Queries) InsertCommandCheck(ctx context.Context, arg InsertCommandCheck
 }
 
 const insertRequest = `-- name: InsertRequest :exec
-
 INSERT INTO requests (user_id, provider_id, model, tokens_in, tokens_out, latency_ms, status, error_msg)
 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
 `
@@ -687,9 +956,6 @@ type InsertRequestParams struct {
 	ErrorMsg   string
 }
 
-// ==============================================================================
-// Requests
-// ==============================================================================
 func (q *Queries) InsertRequest(ctx context.Context, arg InsertRequestParams) error {
 	_, err := q.db.ExecContext(ctx, insertRequest,
 		arg.UserID,
@@ -705,27 +971,111 @@ func (q *Queries) InsertRequest(ctx context.Context, arg InsertRequestParams) er
 }
 
 const insertSafetyEvent = `-- name: InsertSafetyEvent :exec
-
-INSERT INTO safety_events (event_type, description, user_id)
-VALUES (?1, ?2, ?3)
+INSERT INTO safety_events (event_type, description, user_id, stage, action, matched_patterns, redacted_preview)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
 `
 
 type InsertSafetyEventParams struct {
-	EventType   string
-	Description string
-	UserID      int64
+	EventType       string
+	Description     string
+	UserID          int64
+	Stage           string
+	Action          string
+	MatchedPatterns string
+	RedactedPreview string
 }
 
-// ==============================================================================
-// Safety Events
-// ==============================================================================
 func (q *Queries) InsertSafetyEvent(ctx context.Context, arg InsertSafetyEventParams) error {
-	_, err := q.db.ExecContext(ctx, insertSafetyEvent, arg.EventType, arg.Description, arg.UserID)
+	_, err := q.db.ExecContext(ctx, insertSafetyEvent,
+		arg.EventType,
+		arg.Description,
+		arg.UserID,
+		arg.Stage,
+		arg.Action,
+		arg.MatchedPatterns,
+		arg.RedactedPreview,
+	)
 	return err
 }
 
+const listActiveAdminSessions = `-- name: ListActiveAdminSessions :many
+SELECT id, admin_user_id, refresh_token_hash, csrf_secret_hash, expires_at, revoked_at, last_seen_at, client_ip, user_agent, created_at FROM admin_sessions WHERE revoked_at IS NULL AND expires_at > datetime('now') ORDER BY created_at DESC
+`
+
+func (q *Queries) ListActiveAdminSessions(ctx context.Context) ([]AdminSession, error) {
+	rows, err := q.db.QueryContext(ctx, listActiveAdminSessions)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []AdminSession
+	for rows.Next() {
+		var i AdminSession
+		if err := rows.Scan(
+			&i.ID,
+			&i.AdminUserID,
+			&i.RefreshTokenHash,
+			&i.CsrfSecretHash,
+			&i.ExpiresAt,
+			&i.RevokedAt,
+			&i.LastSeenAt,
+			&i.ClientIp,
+			&i.UserAgent,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAdminSessionsByUser = `-- name: ListAdminSessionsByUser :many
+SELECT id, admin_user_id, refresh_token_hash, csrf_secret_hash, expires_at, revoked_at, last_seen_at, client_ip, user_agent, created_at FROM admin_sessions WHERE admin_user_id = ?1 ORDER BY created_at DESC
+`
+
+func (q *Queries) ListAdminSessionsByUser(ctx context.Context, adminUserID int64) ([]AdminSession, error) {
+	rows, err := q.db.QueryContext(ctx, listAdminSessionsByUser, adminUserID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []AdminSession
+	for rows.Next() {
+		var i AdminSession
+		if err := rows.Scan(
+			&i.ID,
+			&i.AdminUserID,
+			&i.RefreshTokenHash,
+			&i.CsrfSecretHash,
+			&i.ExpiresAt,
+			&i.RevokedAt,
+			&i.LastSeenAt,
+			&i.ClientIp,
+			&i.UserAgent,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listAuditLogs = `-- name: ListAuditLogs :many
-SELECT id, actor, "action", target, details, created_at FROM audit_logs ORDER BY created_at DESC LIMIT ?2 OFFSET ?1
+SELECT id, actor, "action", target, details, prev_hash, record_hash, chain_version, request_id, actor_type, created_at FROM audit_logs ORDER BY created_at DESC LIMIT ?2 OFFSET ?1
 `
 
 type ListAuditLogsParams struct {
@@ -748,6 +1098,11 @@ func (q *Queries) ListAuditLogs(ctx context.Context, arg ListAuditLogsParams) ([
 			&i.Action,
 			&i.Target,
 			&i.Details,
+			&i.PrevHash,
+			&i.RecordHash,
+			&i.ChainVersion,
+			&i.RequestID,
+			&i.ActorType,
 			&i.CreatedAt,
 		); err != nil {
 			return nil, err
@@ -764,7 +1119,7 @@ func (q *Queries) ListAuditLogs(ctx context.Context, arg ListAuditLogsParams) ([
 }
 
 const listAuditLogsByAction = `-- name: ListAuditLogsByAction :many
-SELECT id, actor, "action", target, details, created_at FROM audit_logs WHERE action = ?1 ORDER BY created_at DESC LIMIT ?3 OFFSET ?2
+SELECT id, actor, "action", target, details, prev_hash, record_hash, chain_version, request_id, actor_type, created_at FROM audit_logs WHERE action = ?1 ORDER BY created_at DESC LIMIT ?3 OFFSET ?2
 `
 
 type ListAuditLogsByActionParams struct {
@@ -788,6 +1143,135 @@ func (q *Queries) ListAuditLogsByAction(ctx context.Context, arg ListAuditLogsBy
 			&i.Action,
 			&i.Target,
 			&i.Details,
+			&i.PrevHash,
+			&i.RecordHash,
+			&i.ChainVersion,
+			&i.RequestID,
+			&i.ActorType,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAuditLogsByTimeRange = `-- name: ListAuditLogsByTimeRange :many
+SELECT id, actor, "action", target, details, prev_hash, record_hash, chain_version, request_id, actor_type, created_at FROM audit_logs WHERE created_at BETWEEN ?1 AND ?2 ORDER BY created_at DESC
+`
+
+type ListAuditLogsByTimeRangeParams struct {
+	StartTime string
+	EndTime   string
+}
+
+func (q *Queries) ListAuditLogsByTimeRange(ctx context.Context, arg ListAuditLogsByTimeRangeParams) ([]AuditLog, error) {
+	rows, err := q.db.QueryContext(ctx, listAuditLogsByTimeRange, arg.StartTime, arg.EndTime)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []AuditLog
+	for rows.Next() {
+		var i AuditLog
+		if err := rows.Scan(
+			&i.ID,
+			&i.Actor,
+			&i.Action,
+			&i.Target,
+			&i.Details,
+			&i.PrevHash,
+			&i.RecordHash,
+			&i.ChainVersion,
+			&i.RequestID,
+			&i.ActorType,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listPendingCommandApprovals = `-- name: ListPendingCommandApprovals :many
+SELECT id, command_check_id, status, approved_by, source, tool_name, redacted_payload, policy_decision, expires_at, resolved_at, decision_reason, created_at FROM command_approvals WHERE status = 'pending' ORDER BY created_at ASC
+`
+
+func (q *Queries) ListPendingCommandApprovals(ctx context.Context) ([]CommandApproval, error) {
+	rows, err := q.db.QueryContext(ctx, listPendingCommandApprovals)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []CommandApproval
+	for rows.Next() {
+		var i CommandApproval
+		if err := rows.Scan(
+			&i.ID,
+			&i.CommandCheckID,
+			&i.Status,
+			&i.ApprovedBy,
+			&i.Source,
+			&i.ToolName,
+			&i.RedactedPayload,
+			&i.PolicyDecision,
+			&i.ExpiresAt,
+			&i.ResolvedAt,
+			&i.DecisionReason,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAllCommandApprovals = `-- name: ListAllCommandApprovals :many
+SELECT id, command_check_id, status, approved_by, source, tool_name, redacted_payload, policy_decision, expires_at, resolved_at, decision_reason, created_at FROM command_approvals ORDER BY created_at DESC
+`
+
+func (q *Queries) ListAllCommandApprovals(ctx context.Context) ([]CommandApproval, error) {
+	rows, err := q.db.QueryContext(ctx, listAllCommandApprovals)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []CommandApproval
+	for rows.Next() {
+		var i CommandApproval
+		if err := rows.Scan(
+			&i.ID,
+			&i.CommandCheckID,
+			&i.Status,
+			&i.ApprovedBy,
+			&i.Source,
+			&i.ToolName,
+			&i.RedactedPayload,
+			&i.PolicyDecision,
+			&i.ExpiresAt,
+			&i.ResolvedAt,
+			&i.DecisionReason,
 			&i.CreatedAt,
 		); err != nil {
 			return nil, err
@@ -960,7 +1444,7 @@ func (q *Queries) ListRequestsByUser(ctx context.Context, userID int64) ([]Reque
 }
 
 const listSafetyEvents = `-- name: ListSafetyEvents :many
-SELECT id, event_type, description, user_id, created_at FROM safety_events ORDER BY created_at DESC LIMIT ?2 OFFSET ?1
+SELECT id, event_type, description, user_id, stage, "action", matched_patterns, redacted_preview, created_at FROM safety_events ORDER BY created_at DESC LIMIT ?2 OFFSET ?1
 `
 
 type ListSafetyEventsParams struct {
@@ -982,6 +1466,139 @@ func (q *Queries) ListSafetyEvents(ctx context.Context, arg ListSafetyEventsPara
 			&i.EventType,
 			&i.Description,
 			&i.UserID,
+			&i.Stage,
+			&i.Action,
+			&i.MatchedPatterns,
+			&i.RedactedPreview,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSafetyEventsByStage = `-- name: ListSafetyEventsByStage :many
+SELECT id, event_type, description, user_id, stage, "action", matched_patterns, redacted_preview, created_at FROM safety_events WHERE stage = ?1 ORDER BY created_at DESC LIMIT ?3 OFFSET ?2
+`
+
+type ListSafetyEventsByStageParams struct {
+	Stage  string
+	Offset int64
+	Limit  int64
+}
+
+func (q *Queries) ListSafetyEventsByStage(ctx context.Context, arg ListSafetyEventsByStageParams) ([]SafetyEvent, error) {
+	rows, err := q.db.QueryContext(ctx, listSafetyEventsByStage, arg.Stage, arg.Offset, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []SafetyEvent
+	for rows.Next() {
+		var i SafetyEvent
+		if err := rows.Scan(
+			&i.ID,
+			&i.EventType,
+			&i.Description,
+			&i.UserID,
+			&i.Stage,
+			&i.Action,
+			&i.MatchedPatterns,
+			&i.RedactedPreview,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSafetyEventsByType = `-- name: ListSafetyEventsByType :many
+SELECT id, event_type, description, user_id, stage, "action", matched_patterns, redacted_preview, created_at FROM safety_events WHERE event_type = ?1 ORDER BY created_at DESC LIMIT ?3 OFFSET ?2
+`
+
+type ListSafetyEventsByTypeParams struct {
+	EventType string
+	Offset    int64
+	Limit     int64
+}
+
+func (q *Queries) ListSafetyEventsByType(ctx context.Context, arg ListSafetyEventsByTypeParams) ([]SafetyEvent, error) {
+	rows, err := q.db.QueryContext(ctx, listSafetyEventsByType, arg.EventType, arg.Offset, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []SafetyEvent
+	for rows.Next() {
+		var i SafetyEvent
+		if err := rows.Scan(
+			&i.ID,
+			&i.EventType,
+			&i.Description,
+			&i.UserID,
+			&i.Stage,
+			&i.Action,
+			&i.MatchedPatterns,
+			&i.RedactedPreview,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSafetyEventsByUser = `-- name: ListSafetyEventsByUser :many
+SELECT id, event_type, description, user_id, stage, "action", matched_patterns, redacted_preview, created_at FROM safety_events WHERE user_id = ?1 ORDER BY created_at DESC LIMIT ?3 OFFSET ?2
+`
+
+type ListSafetyEventsByUserParams struct {
+	UserID int64
+	Offset int64
+	Limit  int64
+}
+
+func (q *Queries) ListSafetyEventsByUser(ctx context.Context, arg ListSafetyEventsByUserParams) ([]SafetyEvent, error) {
+	rows, err := q.db.QueryContext(ctx, listSafetyEventsByUser, arg.UserID, arg.Offset, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []SafetyEvent
+	for rows.Next() {
+		var i SafetyEvent
+		if err := rows.Scan(
+			&i.ID,
+			&i.EventType,
+			&i.Description,
+			&i.UserID,
+			&i.Stage,
+			&i.Action,
+			&i.MatchedPatterns,
+			&i.RedactedPreview,
 			&i.CreatedAt,
 		); err != nil {
 			return nil, err
@@ -1072,6 +1689,23 @@ func (q *Queries) ListUsers(ctx context.Context) ([]User, error) {
 	return items, nil
 }
 
+const rejectCommandApproval = `-- name: RejectCommandApproval :exec
+UPDATE command_approvals
+SET status = 'rejected', approved_by = ?1, resolved_at = datetime('now'), decision_reason = ?2
+WHERE id = ?3 AND status = 'pending'
+`
+
+type RejectCommandApprovalParams struct {
+	ApprovedBy     string
+	DecisionReason string
+	ID             int64
+}
+
+func (q *Queries) RejectCommandApproval(ctx context.Context, arg RejectCommandApprovalParams) error {
+	_, err := q.db.ExecContext(ctx, rejectCommandApproval, arg.ApprovedBy, arg.DecisionReason, arg.ID)
+	return err
+}
+
 const resetPeriodQuota = `-- name: ResetPeriodQuota :exec
 DELETE FROM quota_usage WHERE period_type = ?1
 `
@@ -1081,18 +1715,114 @@ func (q *Queries) ResetPeriodQuota(ctx context.Context, periodType string) error
 	return err
 }
 
+const revokeAdminSession = `-- name: RevokeAdminSession :exec
+UPDATE admin_sessions SET revoked_at = datetime('now') WHERE id = ?1
+`
+
+func (q *Queries) RevokeAdminSession(ctx context.Context, id string) error {
+	_, err := q.db.ExecContext(ctx, revokeAdminSession, id)
+	return err
+}
+
+const rotateAdminSessionRefresh = `-- name: RotateAdminSessionRefresh :exec
+UPDATE admin_sessions SET refresh_token_hash = ?2, expires_at = ?3 WHERE id = ?1
+`
+
+func (q *Queries) RotateAdminSessionRefresh(ctx context.Context, id string, refreshTokenHash string, expiresAt string) error {
+	_, err := q.db.ExecContext(ctx, rotateAdminSessionRefresh, id, refreshTokenHash, expiresAt)
+	return err
+}
+
+const revokeAllAdminSessionsForUser = `-- name: RevokeAllAdminSessionsForUser :exec
+UPDATE admin_sessions SET revoked_at = datetime('now') WHERE admin_user_id = ?1 AND revoked_at IS NULL
+`
+
+func (q *Queries) RevokeAllAdminSessionsForUser(ctx context.Context, adminUserID int64) error {
+	_, err := q.db.ExecContext(ctx, revokeAllAdminSessionsForUser, adminUserID)
+	return err
+}
+
+const updateAdminAuthFields = `-- name: UpdateAdminAuthFields :exec
+UPDATE admin_users
+SET must_change_password = ?1,
+    failed_login_count = ?2,
+    locked_until = ?3,
+    last_login_at = ?4,
+    password_changed_at = ?5
+WHERE id = ?6
+`
+
+type UpdateAdminAuthFieldsParams struct {
+	MustChangePassword int64
+	FailedLoginCount   int64
+	LockedUntil        sql.NullString
+	LastLoginAt        sql.NullString
+	PasswordChangedAt  sql.NullString
+	ID                 int64
+}
+
+func (q *Queries) UpdateAdminAuthFields(ctx context.Context, arg UpdateAdminAuthFieldsParams) error {
+	_, err := q.db.ExecContext(ctx, updateAdminAuthFields,
+		arg.MustChangePassword,
+		arg.FailedLoginCount,
+		arg.LockedUntil,
+		arg.LastLoginAt,
+		arg.PasswordChangedAt,
+		arg.ID,
+	)
+	return err
+}
+
+const updateAdminPassword = `-- name: UpdateAdminPassword :exec
+UPDATE admin_users
+SET password_hash = ?1,
+    must_change_password = ?2,
+    password_changed_at = datetime('now')
+WHERE id = ?3
+`
+
+type UpdateAdminPasswordParams struct {
+	PasswordHash       string
+	MustChangePassword int64
+	ID                 int64
+}
+
+func (q *Queries) UpdateAdminPassword(ctx context.Context, arg UpdateAdminPasswordParams) error {
+	_, err := q.db.ExecContext(ctx, updateAdminPassword, arg.PasswordHash, arg.MustChangePassword, arg.ID)
+	return err
+}
+
+const updateAdminSessionLastSeen = `-- name: UpdateAdminSessionLastSeen :exec
+UPDATE admin_sessions SET last_seen_at = datetime('now') WHERE id = ?1
+`
+
+func (q *Queries) UpdateAdminSessionLastSeen(ctx context.Context, id string) error {
+	_, err := q.db.ExecContext(ctx, updateAdminSessionLastSeen, id)
+	return err
+}
+
 const updateCommandApproval = `-- name: UpdateCommandApproval :exec
-UPDATE command_approvals SET status = ?1, approved_by = ?2 WHERE id = ?3
+UPDATE command_approvals
+SET status = ?1, approved_by = ?2, resolved_at = ?3, decision_reason = ?4
+WHERE id = ?5
 `
 
 type UpdateCommandApprovalParams struct {
-	Status     string
-	ApprovedBy sql.NullString
-	ID         int64
+	Status         string
+	ApprovedBy     sql.NullString
+	ResolvedAt     sql.NullString
+	DecisionReason string
+	ID             int64
 }
 
 func (q *Queries) UpdateCommandApproval(ctx context.Context, arg UpdateCommandApprovalParams) error {
-	_, err := q.db.ExecContext(ctx, updateCommandApproval, arg.Status, arg.ApprovedBy, arg.ID)
+	_, err := q.db.ExecContext(ctx, updateCommandApproval,
+		arg.Status,
+		arg.ApprovedBy,
+		arg.ResolvedAt,
+		arg.DecisionReason,
+		arg.ID,
+	)
 	return err
 }
 
@@ -1224,7 +1954,6 @@ func (q *Queries) UpdateUserQuota(ctx context.Context, arg UpdateUserQuotaParams
 }
 
 const upsertQuotaUsage = `-- name: UpsertQuotaUsage :exec
-
 INSERT OR REPLACE INTO quota_usage (id, user_id, period_type, period_start, tokens_used, requests_count)
 VALUES (
     (SELECT id FROM quota_usage WHERE user_id = ?1 AND period_type = ?2 AND period_start = ?3),
@@ -1240,9 +1969,6 @@ type UpsertQuotaUsageParams struct {
 	RequestsCount int64
 }
 
-// ==============================================================================
-// Quota Usage
-// ==============================================================================
 func (q *Queries) UpsertQuotaUsage(ctx context.Context, arg UpsertQuotaUsageParams) error {
 	_, err := q.db.ExecContext(ctx, upsertQuotaUsage,
 		arg.UserID,
@@ -1252,4 +1978,44 @@ func (q *Queries) UpsertQuotaUsage(ctx context.Context, arg UpsertQuotaUsagePara
 		arg.RequestsCount,
 	)
 	return err
+}
+
+const verifyAuditChain = `-- name: VerifyAuditChain :many
+SELECT id, prev_hash, record_hash, chain_version, created_at
+FROM audit_logs
+WHERE chain_version = ?1
+ORDER BY id ASC
+`
+
+type VerifyAuditChainParams struct {
+	ChainVersion int64
+}
+
+func (q *Queries) VerifyAuditChain(ctx context.Context, arg VerifyAuditChainParams) ([]AuditLog, error) {
+	rows, err := q.db.QueryContext(ctx, verifyAuditChain, arg.ChainVersion)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []AuditLog
+	for rows.Next() {
+		var i AuditLog
+		if err := rows.Scan(
+			&i.ID,
+			&i.PrevHash,
+			&i.RecordHash,
+			&i.ChainVersion,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }

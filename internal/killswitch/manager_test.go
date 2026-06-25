@@ -20,6 +20,10 @@ func ctxWithUser(internalUserID string) context.Context {
 		&types.User{InternalUserID: internalUserID})
 }
 
+func ctxWithProviderID(providerID int64) context.Context {
+	return context.WithValue(context.Background(), contextkeys.ProviderIDKey, providerID)
+}
+
 // --- State string representations ---
 
 func TestStateStrings(t *testing.T) {
@@ -217,6 +221,46 @@ func TestDisableEnableProvider(t *testing.T) {
 	ks.EnableProvider(provID)
 	if ks.IsProviderDisabled(provID) {
 		t.Error("provider should not be disabled after EnableProvider")
+	}
+}
+
+func TestIsBlocked_ProviderDisabled(t *testing.T) {
+	ks := New()
+	const provID int64 = 5
+	ks.DisableProvider(provID)
+
+	ctx := ctxWithProviderID(provID)
+	blocked, reason := ks.IsBlocked(ctx)
+	if !blocked {
+		t.Error("expected blocked=true for disabled provider")
+	}
+	if reason != "provider is disabled" {
+		t.Errorf("reason = %q, want 'provider is disabled'", reason)
+	}
+}
+
+func TestIsBlocked_ProviderNotDisabled(t *testing.T) {
+	ks := New()
+	ctx := ctxWithProviderID(99)
+	blocked, _ := ks.IsBlocked(ctx)
+	if blocked {
+		t.Error("provider 99 should not be blocked when never disabled")
+	}
+}
+
+func TestIsBlocked_ProviderEnabledRestoresAccess(t *testing.T) {
+	ks := New()
+	const provID int64 = 7
+	ks.DisableProvider(provID)
+
+	ctx := ctxWithProviderID(provID)
+	if blocked, _ := ks.IsBlocked(ctx); !blocked {
+		t.Fatal("expected blocked after DisableProvider")
+	}
+
+	ks.EnableProvider(provID)
+	if blocked, _ := ks.IsBlocked(ctx); blocked {
+		t.Error("expected not blocked after EnableProvider")
 	}
 }
 

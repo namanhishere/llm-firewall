@@ -154,32 +154,83 @@ SELECT * FROM command_checks WHERE id = @id;
 SELECT * FROM command_checks WHERE decision = 'pending' ORDER BY created_at ASC;
 
 -- ==============================================================================
--- Command Approvals
+-- Command Approvals (enriched with security fields)
 -- ==============================================================================
 
 -- name: InsertCommandApproval :exec
-INSERT INTO command_approvals (command_check_id, status, approved_by)
-VALUES (@command_check_id, @status, @approved_by);
+INSERT INTO command_approvals (command_check_id, status, approved_by, source, tool_name, redacted_payload, policy_decision, expires_at, decision_reason)
+VALUES (@command_check_id, @status, @approved_by, @source, @tool_name, @redacted_payload, @policy_decision, @expires_at, @decision_reason);
 
 -- name: GetCommandApprovalByCheckID :one
 SELECT * FROM command_approvals WHERE command_check_id = @command_check_id;
 
+-- name: GetCommandApprovalByID :one
+SELECT * FROM command_approvals WHERE id = @id;
+
+-- name: ListPendingCommandApprovals :many
+SELECT * FROM command_approvals WHERE status = 'pending' ORDER BY created_at ASC;
+
+-- name: ListAllCommandApprovals :many
+SELECT * FROM command_approvals ORDER BY created_at DESC;
+
+-- name: ApproveCommandApproval :exec
+UPDATE command_approvals
+SET status = 'approved', approved_by = @approved_by, resolved_at = datetime('now'), decision_reason = @decision_reason
+WHERE id = @id AND status = 'pending';
+
+-- name: RejectCommandApproval :exec
+UPDATE command_approvals
+SET status = 'rejected', approved_by = @approved_by, resolved_at = datetime('now'), decision_reason = @decision_reason
+WHERE id = @id AND status = 'pending';
+
+-- name: ExpireCommandApproval :exec
+UPDATE command_approvals
+SET status = 'expired', resolved_at = datetime('now'), decision_reason = 'Auto-expired: approval window elapsed'
+WHERE id = @id AND status = 'pending';
+
+-- name: ExpirePendingCommandApprovals :exec
+UPDATE command_approvals
+SET status = 'expired', resolved_at = datetime('now'), decision_reason = 'Auto-expired: approval window elapsed'
+WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at <= datetime('now');
+
 -- name: UpdateCommandApproval :exec
-UPDATE command_approvals SET status = @status, approved_by = @approved_by WHERE id = @id;
+UPDATE command_approvals
+SET status = @status, approved_by = @approved_by, resolved_at = @resolved_at, decision_reason = @decision_reason
+WHERE id = @id;
 
 -- ==============================================================================
--- Audit Logs
+-- Audit Logs (enriched with chain fields)
 -- ==============================================================================
 
 -- name: InsertAuditLog :exec
-INSERT INTO audit_logs (actor, action, target, details)
-VALUES (@actor, @action, @target, @details);
+INSERT INTO audit_logs (actor, action, target, details, prev_hash, record_hash, chain_version, request_id, actor_type)
+VALUES (@actor, @action, @target, @details, @prev_hash, @record_hash, @chain_version, @request_id, @actor_type);
 
 -- name: ListAuditLogs :many
 SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT @limit OFFSET @offset;
 
 -- name: ListAuditLogsByAction :many
 SELECT * FROM audit_logs WHERE action = @action ORDER BY created_at DESC LIMIT @limit OFFSET @offset;
+
+-- name: ListAuditLogsByTimeRange :many
+SELECT * FROM audit_logs WHERE created_at BETWEEN @start_time AND @end_time ORDER BY created_at DESC;
+
+-- name: GetAuditLogByID :one
+SELECT * FROM audit_logs WHERE id = @id;
+
+-- name: GetLastAuditLog :one
+SELECT * FROM audit_logs ORDER BY id DESC LIMIT 1;
+
+-- name: VerifyAuditChain :many
+SELECT id, prev_hash, record_hash, chain_version, created_at
+FROM audit_logs
+WHERE chain_version = @chain_version
+ORDER BY id ASC;
+
+-- name: ExportAuditLogs :many
+SELECT * FROM audit_logs
+WHERE created_at >= @start_time AND created_at <= @end_time
+ORDER BY id ASC;
 
 -- ==============================================================================
 -- Quota Usage
@@ -199,26 +250,92 @@ SELECT * FROM quota_usage WHERE user_id = @user_id AND period_type = @period_typ
 DELETE FROM quota_usage WHERE period_type = @period_type;
 
 -- ==============================================================================
--- Safety Events
+-- Safety Events (enriched with security fields)
 -- ==============================================================================
 
 -- name: InsertSafetyEvent :exec
-INSERT INTO safety_events (event_type, description, user_id)
-VALUES (@event_type, @description, @user_id);
+INSERT INTO safety_events (event_type, description, user_id, stage, action, matched_patterns, redacted_preview)
+VALUES (@event_type, @description, @user_id, @stage, @action, @matched_patterns, @redacted_preview);
 
 -- name: ListSafetyEvents :many
 SELECT * FROM safety_events ORDER BY created_at DESC LIMIT @limit OFFSET @offset;
+
+-- name: ListSafetyEventsByStage :many
+SELECT * FROM safety_events WHERE stage = @stage ORDER BY created_at DESC LIMIT @limit OFFSET @offset;
+
+-- name: ListSafetyEventsByType :many
+SELECT * FROM safety_events WHERE event_type = @event_type ORDER BY created_at DESC LIMIT @limit OFFSET @offset;
+
+-- name: ListSafetyEventsByUser :many
+SELECT * FROM safety_events WHERE user_id = @user_id ORDER BY created_at DESC LIMIT @limit OFFSET @offset;
+
+-- name: GetSafetyEventByID :one
+SELECT * FROM safety_events WHERE id = @id;
+
+-- ==============================================================================
+-- Admin Sessions
+-- ==============================================================================
+
+-- name: CreateAdminSession :exec
+INSERT INTO admin_sessions (id, admin_user_id, refresh_token_hash, csrf_secret_hash, expires_at, client_ip, user_agent)
+VALUES (@id, @admin_user_id, @refresh_token_hash, @csrf_secret_hash, @expires_at, @client_ip, @user_agent);
+
+-- name: GetAdminSessionByID :one
+SELECT * FROM admin_sessions WHERE id = @id;
+
+-- name: GetAdminSessionByRefreshHash :one
+SELECT * FROM admin_sessions WHERE refresh_token_hash = @refresh_token_hash;
+
+-- name: ListAdminSessionsByUser :many
+SELECT * FROM admin_sessions WHERE admin_user_id = @admin_user_id ORDER BY created_at DESC;
+
+-- name: ListActiveAdminSessions :many
+SELECT * FROM admin_sessions WHERE revoked_at IS NULL AND expires_at > datetime('now') ORDER BY created_at DESC;
+
+-- name: RevokeAdminSession :exec
+UPDATE admin_sessions SET revoked_at = datetime('now') WHERE id = @id;
+
+-- name: RotateAdminSessionRefresh :exec
+UPDATE admin_sessions SET refresh_token_hash = @refresh_token_hash, expires_at = @expires_at WHERE id = @id;
+
+-- name: RevokeAllAdminSessionsForUser :exec
+UPDATE admin_sessions SET revoked_at = datetime('now') WHERE admin_user_id = @admin_user_id AND revoked_at IS NULL;
+
+-- name: UpdateAdminSessionLastSeen :exec
+UPDATE admin_sessions SET last_seen_at = datetime('now') WHERE id = @id;
+
+-- name: ExpireAdminSessions :exec
+UPDATE admin_sessions SET revoked_at = datetime('now') WHERE revoked_at IS NULL AND expires_at <= datetime('now');
 
 -- ==============================================================================
 -- Admin Users
 -- ==============================================================================
 
 -- name: CreateAdminUser :exec
-INSERT INTO admin_users (username, password_hash)
-VALUES (@username, @password_hash);
+INSERT INTO admin_users (username, password_hash, must_change_password, failed_login_count, locked_until, last_login_at, password_changed_at)
+VALUES (@username, @password_hash, @must_change_password, @failed_login_count, @locked_until, @last_login_at, @password_changed_at);
 
 -- name: GetAdminByUsername :one
 SELECT * FROM admin_users WHERE username = @username;
+
+-- name: GetAdminByID :one
+SELECT * FROM admin_users WHERE id = @id;
+
+-- name: UpdateAdminAuthFields :exec
+UPDATE admin_users
+SET must_change_password = @must_change_password,
+    failed_login_count = @failed_login_count,
+    locked_until = @locked_until,
+    last_login_at = @last_login_at,
+    password_changed_at = @password_changed_at
+WHERE id = @id;
+
+-- name: UpdateAdminPassword :exec
+UPDATE admin_users
+SET password_hash = @password_hash,
+    must_change_password = @must_change_password,
+    password_changed_at = datetime('now')
+WHERE id = @id;
 
 -- ==============================================================================
 -- Dashboard Stats

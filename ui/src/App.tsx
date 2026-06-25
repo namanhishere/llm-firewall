@@ -12,6 +12,8 @@ import SecretsPage from "@/pages/Secrets"
 import LogsPage from "@/pages/Logs"
 import ApprovalsPage from "@/pages/Approvals"
 import KillSwitchPage from "@/pages/KillSwitch"
+import SessionsPage from "@/pages/Sessions"
+import SettingsPage from "@/pages/Settings"
 
 export default function App() {
   return (
@@ -36,6 +38,8 @@ export default function App() {
             <Route path="/logs" element={<LogsPage />} />
             <Route path="/approvals" element={<ApprovalsPage />} />
             <Route path="/kill-switch" element={<KillSwitchPage />} />
+            <Route path="/sessions" element={<SessionsPage />} />
+            <Route path="/settings" element={<SettingsPage />} />
           </Route>
         </Routes>
       </AuthProvider>

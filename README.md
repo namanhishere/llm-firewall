@@ -20,37 +20,54 @@ A Go + React proxy server that sits between coding agents and upstream LLM provi
 
 ## Quick Start (Docker)
 
+The example config (`cfg.example.yaml`) contains local-development defaults. Docker needs different values for several keys because the container runs as an unprivileged user (uid 65534) and config/database/key files live under `/data/`.
+
 ```bash
-# 1. Copy the example config
+# 1. Copy and edit the config for Docker
 cp cfg.example.yaml cfg.yaml
+# Now edit cfg.yaml. The minimum changes needed:
+#
+#   server.host:        "0.0.0.0"           # Docker needs 0.0.0.0, not 127.0.0.1
+#   database.path:      "/data/gateway.db"   # absolute path, not "data/gateway.db"
+#   crypto.age_private_key_path: "/data/age.key"  # writable by uid 65534
+#   admin_auth.jwt_secret: "<your-secret>"   # generate: openssl rand -hex 32
+#   bootstrap.token:    "<your-token>"       # must match GATEWAY_BOOTSTRAP_TOKEN
+#
+# Create a .env file with the bootstrap token:
+echo 'GATEWAY_BOOTSTRAP_TOKEN=your-secure-token' > .env
+# Make sure the token in .env matches bootstrap.token in cfg.yaml.
 
-# 2. Create the data directory
+# 2. Create the data directory with correct ownership
+#    The container runs as uid 65534 (nobody). The host directory must be
+#    writable by that uid, otherwise SQLite will fail with "unable to open
+#    database file (14)".
 mkdir -p data
+chown 65534:65534 data
+# (If chown fails without sudo, use a root container:
+#  docker run --rm -v "$(pwd)/data:/mnt" alpine:3.21 chown 65534:65534 /mnt)
 
-# 3. Set the bootstrap token (used once to create the first admin)
-export GATEWAY_BOOTSTRAP_TOKEN=your-secure-token
+# 3. Build and start
+docker compose up -d --build
 
-# 4. Start the stack
-docker compose up -d
-
-# 5. Verify it is running
-curl http://localhost:8080/health
+# 4. Verify it is running
+curl http://localhost:8088/health
 # {"status":"ok"}
 
-# 6. Find the generated admin credentials in the logs
+# 5. Find the generated admin credentials in the logs
 docker compose logs gateway | grep "Admin created"
 # Admin created. Username: admin, Password: <random-16-chars>
 
-# 7. Open the admin UI in your browser
-open http://localhost:8080
+# 6. Open the admin UI in your browser
+# (port 8088 is mapped to container port 8080)
+open http://localhost:8088
 ```
 
 On first startup the gateway will:
 
-1. Copy `cfg.example.yaml` to `cfg.yaml` if the config file does not exist.
-2. Run SQLite migrations (goose) to create all 11 tables.
-3. Generate an age X25519 keypair at the configured path (`/etc/gateway/age.key`) if it does not exist.
-4. Create an `admin` user with a random 16-character password if `GATEWAY_BOOTSTRAP_TOKEN` is set and matches the configured token.
+1. Read `cfg.yaml` from `/data/cfg.yaml` (the `GATEWAY_CONFIG_PATH` env var in the Dockerfile overrides the `-config` flag default).
+2. Run SQLite migrations (goose) to create all 16 tables.
+3. Generate an age X25519 keypair at `crypto.age_private_key_path` if it does not exist.
+4. Create an `admin` user with a random 16-character password — only if `GATEWAY_BOOTSTRAP_TOKEN` matches `bootstrap.token` AND no admin users exist yet.
 
 ---
 
@@ -73,7 +90,7 @@ Flags accepted by the gateway binary:
 
 | Flag | Default | Description |
 |---|---|---|
-| `--config` | `cfg.yaml` | Path to YAML configuration file |
+| `--config` | `cfg.yaml` (or `$GATEWAY_CONFIG_PATH`) | Path to YAML configuration file. Falls back to the `GATEWAY_CONFIG_PATH` environment variable if set. |
 | `--dev` | `false` | Enable development mode (Vite proxy + verbose logging) |
 | `--port` | `0` | Override server port (`0` = use config value) |
 | `--shutdown-timeout` | `30s` | Graceful shutdown drain timeout |
@@ -88,26 +105,26 @@ All keys live in `cfg.yaml`. A complete example is in `cfg.example.yaml`.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `server.host` | `string` | `"127.0.0.1"` | IP address the HTTP server binds to |
+| `server.host` | `string` | `"127.0.0.1"` | IP address the HTTP server binds to. Use `"0.0.0.0"` for Docker containers — `127.0.0.1` inside a container prevents port forwarding from the host. |
 | `server.port` | `int` | `8080` | TCP port the HTTP server listens on |
 
 ### `database`
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `database.path` | `string` | `"data/gateway.db"` | Path to the SQLite database file. Created automatically. |
+| `database.path` | `string` | `"data/gateway.db"` | Path to the SQLite database file. Created automatically. Use an absolute path (e.g. `"/data/gateway.db"`) in Docker to match the volume mount. |
 
 ### `crypto`
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `crypto.age_private_key_path` | `string` | `""` | Path to the age X25519 private key file. Used for encrypting/decrypting secret aliases. Generate via `age-keygen -o /etc/gateway/age.key`. If blank, secret encryption is skipped. |
+| `crypto.age_private_key_path` | `string` | `""` | Path to the age X25519 private key file. Used for encrypting/decrypting secret aliases. Generate via `age-keygen -o /data/age.key`. Must be writable by the gateway process user (uid 65534 in Docker). If blank, secret encryption is skipped. |
 
 ### `bootstrap`
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `bootstrap.token` | `string` | `""` | Expected bootstrap token. The first admin user is created only when `GATEWAY_BOOTSTRAP_TOKEN` env var matches this value AND no admin users exist yet. If the config token is empty, the hardcoded secret `"gateway-bootstrap-2025"` is used as fallback. |
+| `bootstrap.token` | `string` | `""` | Expected bootstrap token. The first admin user is created only when `GATEWAY_BOOTSTRAP_TOKEN` env var matches this value AND no admin users exist yet. If the config token is empty and `GATEWAY_BOOTSTRAP_TOKEN` is set, production startup fails with a fatal error. Dev mode (`--dev`) skips bootstrap silently. |
 
 ---
 
@@ -492,6 +509,20 @@ Additionally, individual users and providers can be disabled independently of th
 
 ## Security Model
 
+### Defense in Depth
+
+The gateway implements multiple security layers, each enforcing a specific protection domain. Requests pass through these layers in order:
+
+1. **Authentication** -- API tokens (prefix `gw_`) or admin sessions (JWT)
+2. **Rate Limiting** -- Per-user sliding window to prevent abuse
+3. **Alias Resolution** -- Age-encrypted secret retrieval (never plaintext keys in transit)
+4. **Command Safety** -- AST-based shell classification with user permission levels
+5. **Prompt Firewall** -- Regex-based injection detection and entropy-based secret detection
+6. **Egress Policy** -- SSRF prevention with blocklist for private/cloud IPs
+7. **DLP Enforcement** -- Configurable block/redact/log modes with pattern matching
+8. **Response Redaction** -- Inline secret replacement in JSON and SSE responses
+9. **Audit Trail** -- Immutable chain-hashed logging of all events
+
 ### Secret Isolation
 
 Real API keys (Anthropic, OpenAI, etc.) are never stored in plain text. The flow:
@@ -534,6 +565,147 @@ Additionally, a 26-pattern secret detector scans both request and response bodie
 ### Redaction
 
 Response bodies (both JSON and SSE streams) are scanned by the same 26-pattern secret detector. Any match is replaced inline with `[REDACTED:<pattern_name>]`. For SSE streams, individual events are processed and flushed as they arrive, preserving real-time streaming.
+
+### Bootstrap Security
+
+The bootstrap token mechanism provides controlled first-admin creation with a fail-closed security posture:
+
+**Fail-closed behavior** -- If `bootstrap.token` is configured in `cfg.yaml` but the `GATEWAY_BOOTSTRAP_TOKEN` environment variable is not set or does not match, the gateway refuses to start in production. This prevents accidental exposure with an unconfigured bootstrap token.
+
+**One-time use** -- The bootstrap token creates exactly one admin user. After the first admin exists in the database, subsequent startup attempts with matching tokens are ignored silently.
+
+**Token generation** -- Generate a secure bootstrap token before first startup:
+
+```bash
+# Generate a random 32-byte token encoded as base64url
+openssl rand -base64 32
+```
+
+Store the token in your secrets manager or environment configuration. Never commit it to version control.
+
+**Production checklist**:
+- [ ] Set `bootstrap.token` in `cfg.yaml` before first startup
+- [ ] Set `GATEWAY_BOOTSTRAP_TOKEN` environment variable at runtime
+- [ ] Delete `data/gateway.db` if you need to re-bootstrap
+- [ ] Rotate the bootstrap token periodically (creates new admin, retains existing admins)
+
+### Session Management
+
+Admin sessions use cookie-based authentication with defense against common session attacks:
+
+| Protection | Implementation |
+|---|---|
+| Session fixation prevention | Session ID regenerated on login |
+| Session revocation | Immediate invalidation via revoked_at timestamp |
+| Refresh token rotation | New refresh token on each refresh; old token invalidated |
+| CSRF protection | Double-submit cookie pattern with X-CSRF-Token header |
+| Secure cookie flags | HttpOnly, Secure (production), SameSite=Strict |
+| Constant-time comparison | All token comparisons use `crypto/subtle.ConstantTimeCompare` |
+| Session listing | Admins can view and revoke their own active sessions |
+
+**Cookie configuration**:
+- `Name`: `gateway_session` (configurable)
+- `Path`: `/api` (API routes only, not static assets)
+- `Expires`: Configurable TTL (default 1 hour)
+- `HttpOnly`: `true` (prevents JavaScript access)
+- `Secure`: `true` in production, `false` in development
+- `SameSite`: `Strict` (strict same-site cookies)
+
+**Revoking sessions**:
+```bash
+# Via API
+curl -X POST /api/admin/sessions/{sessionId}/revoke \
+  -H "Authorization: Bearer $JWT"
+```
+
+### Agent Integration
+
+The gateway exposes an Anthropic-compatible API for coding agents. Below are integration patterns for common agents.
+
+**API token management**:
+Agents receive `gw_...` prefixed tokens that are stored hashed in the database. The raw token is shown only once at creation time.
+
+```
+Authorization: Bearer gw_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+# or
+x-api-key: gw_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+```
+
+**Provider key aliasing**:
+Agents should use alias-based provider keys to avoid embedding real API keys:
+
+```
+x-provider-key: alias:anthropic-production
+```
+
+The alias `anthropic-production` must be created by an admin first. The real API key is resolved server-side and never exposed to the agent.
+
+**Example: claude-code integration**:
+```bash
+export ANTHROPIC_BASE_URL=https://your-gateway.example.com/v1
+export ANTHROPIC_API_KEY=gw_your_agent_token_here
+
+claude-code
+```
+
+**Example: aider integration**:
+```bash
+export ANTHROPIC_API_KEY=gw_your_agent_token_here
+
+aider --model claude-sonnet-4-20250514 \
+      --openai-api-base https://your-gateway.example.com/v1
+```
+
+**Example: gateway-exec wrapper script**:
+```bash
+#!/bin/bash
+# Gateway exec wrapper for agents
+
+export GATEWAY_URL="${GATEWAY_URL:-https://your-gateway.example.com}"
+export ANTHROPIC_API_KEY="$1"
+
+if [ -z "$ANTHROPIC_API_KEY" ]; then
+    echo "Usage: $0 <gateway-token>" >&2
+    exit 1
+fi
+
+export ANTHROPIC_BASE_URL="$GATEWAY_URL/v1"
+export ANTHROPIC_API_KEY
+
+shift
+exec "$@"
+```
+
+**Rate limiting**:
+Agents are subject to per-user rate limiting (sliding window). The following headers are returned on each response:
+
+```
+X-RateLimit-Limit: 60
+X-RateLimit-Remaining: 45
+X-RateLimit-Reset: 1700000000
+```
+
+If `X-RateLimit-Remaining` reaches 0, subsequent requests return 429 until the window resets.
+
+**Quota tracking**:
+Agent token usage is tracked against per-user daily and monthly quotas. Quota usage is queryable:
+
+```bash
+curl -H "Authorization: Bearer gw_token" https://gateway/api/me/quota
+```
+
+Response:
+```json
+{
+  "daily_used": 45000,
+  "daily_limit": 100000,
+  "daily_remaining": 55000,
+  "monthly_used": 450000,
+  "monthly_limit": 2000000,
+  "monthly_remaining": 1550000,
+  "resets_at": "2025-06-14T00:00:00Z"
+}
+```
 
 ### Audit Trail
 
@@ -661,39 +833,33 @@ Migrations are written in Go (goose) and stored in `internal/db/migrations/`. Th
 
 ## Docker Deployment
 
-The project is designed for single-binary deployment. A multi-stage Dockerfile builds the React UI in a Node stage, compiles the Go binary with the UI embedded, and produces a minimal final image.
+The project is designed for single-binary deployment. A multi-stage Dockerfile builds the React UI in a Node stage, compiles the Go binary with the UI embedded, and produces a minimal final image running as non-root user `65534` (nobody).
 
-```dockerfile
-# Stage 1: Build UI
-FROM node:22-alpine AS ui-builder
-WORKDIR /app/ui
-COPY ui/package.json ui/package-lock.json ./
-RUN npm ci
-COPY ui/ ./
-RUN npm run build
+### Configuration for Docker
 
-# Stage 2: Build Go binary
-FROM golang:1.25-alpine AS go-builder
-WORKDIR /app
-COPY go.mod go.sum ./
-RUN go mod download
-COPY . .
-COPY --from=ui-builder /app/ui/dist ./ui/dist
-RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o gateway ./cmd/gateway
+The example config (`cfg.example.yaml`) uses local-development defaults. Docker deployments **must** change three keys:
 
-# Stage 3: Minimal runtime
-FROM alpine:3.21
-RUN apk add --no-cache ca-certificates
-RUN mkdir -p /data && chown 65534:65534 /data
-COPY --from=go-builder /app/gateway /gateway
-EXPOSE 8080
-VOLUME ["/data"]
-ENV GATEWAY_CONFIG_PATH=/data/cfg.yaml
-ENV GATEWAY_AGE_KEY_PATH=/data/age.key
-ENV GATEWAY_BOOTSTRAP_TOKEN=
-USER 65534
-ENTRYPOINT ["/gateway"]
+| Key | Local default | Docker value | Why |
+|---|---|---|---|
+| `server.host` | `127.0.0.1` | `0.0.0.0` | Docker cannot forward host ports to a loopback-only container. `0.0.0.0` binds all interfaces inside the container. |
+| `database.path` | `data/gateway.db` | `/data/gateway.db` | Relative paths resolve against the CWD (`/app`), but the volume mount is at `/data`. Use an absolute path. |
+| `crypto.age_private_key_path` | `/etc/gateway/age.key` | `/data/age.key` | The container runs as uid 65534 and cannot write to `/etc/gateway/`. `/data/` is the only writable mount. |
+| `admin_auth.jwt_secret` | `""` | A generated secret | The validator requires at least one of `jwt_secret` or `jwt_key_path` to be set. Generate with `openssl rand -hex 32`. |
+| `bootstrap.token` | `""` | Your chosen token | Must match the `GATEWAY_BOOTSTRAP_TOKEN` environment variable. If the env var is set and the config token is empty, the gateway refuses to start (fail-closed). |
+
+### Data directory permissions
+
+The `./data/` bind mount must be writable by uid 65534. SQLite needs write access to create the database file, WAL journal, and migration bookkeeping:
+
+```bash
+mkdir -p data
+# Option A: chown (requires root/sudo)
+chown 65534:65534 data
+# Option B: use a root container as a one-shot helper
+docker run --rm -v "$(pwd)/data:/mnt" alpine:3.21 chown 65534:65534 /mnt
 ```
+
+Without this, the container logs will show `"unable to open database file (14)"` and `log.Fatalf` will exit, causing Docker to restart it in a crash loop.
 
 ### docker-compose.yml
 
@@ -702,14 +868,40 @@ services:
   gateway:
     build: .
     ports:
-      - "8080:8080"
+      - "8088:8080"                             # host:container
     volumes:
-      - ./cfg.yaml:/data/cfg.yaml:ro
-      - ./data:/data
+      - ./cfg.yaml:/data/cfg.yaml               # config, read-only
+      - ./data:/data                            # SQLite DB + age.key
     environment:
-      - GATEWAY_BOOTSTRAP_TOKEN=${GATEWAY_BOOTSTRAP_TOKEN}
+      - GATEWAY_BOOTSTRAP_TOKEN=${GATEWAY_BOOTSTRAP_TOKEN:-}
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
 ```
+
+Key points:
+
+- **Port mapping**: `8088:8080` — the gateway listens on 8080 inside the container, exposed as 8088 on the host. Change the host port to whatever you prefer.
+- **Config is read-only**: the `cfg.yaml` mount is intentionally read-only using the `:ro` flag (not shown in compose; add `:ro` for security in production).
+- **`.env` file**: docker-compose reads `GATEWAY_BOOTSTRAP_TOKEN` from a `.env` file in the project root. Create one: `echo 'GATEWAY_BOOTSTRAP_TOKEN=your-token' > .env`.
+- **Non-root**: the container runs as uid 65534 with `no-new-privileges`.
+- **Only `/data/` is writable**: all other paths (rootfs, `/etc/`, `/app/`) are read-only at the Docker image level.
+
+### What the Dockerfile provides
+
+The runtime image sets these environment variables:
+
+| Variable | Value | Purpose |
+|---|---|---|
+| `GATEWAY_CONFIG_PATH` | `/data/cfg.yaml` | Overrides the `-config` flag default so the binary finds config at the mount point |
+| `GATEWAY_AGE_KEY_PATH` | `/data/age.key` | Default path for auto-generated age keypair |
+| `GATEWAY_BOOTSTRAP_TOKEN` | `""` (overridden at runtime) | Bootstrap token injected from host environment |
 
 ### Volumes and Persistence
 
@@ -717,13 +909,70 @@ services:
 |---|---|---|
 | `./cfg.yaml` | Gateway configuration | Mount as read-only to `/data/cfg.yaml` |
 | `./data/` | SQLite database directory | Persistent, contains `gateway.db` and `age.key` |
-| `./data/age.key` | Age private key | Auto-generated on first boot if missing |
+| `./data/age.key` | Age private key | Auto-generated on first boot if `crypto.age_private_key_path` is set |
 
-**Note**: The age private key is auto-generated at the path specified by `GATEWAY_AGE_KEY_PATH` (default: `/data/age.key`) on first startup if it doesn't exist. The `./data` volume should be persisted to retain this key across restarts.
+**Note**: The age private key is auto-generated at `crypto.age_private_key_path` on first startup if the file doesn't exist. The `./data` volume must be persisted to retain this key across container restarts — losing it makes all encrypted secrets unrecoverable.
 
 ---
 
 ## Troubleshooting
+
+### Docker: `cfg.yaml: no such file or directory`
+
+**Symptom**: Container exits immediately with `failed to load config: read config file: open cfg.yaml: no such file or directory`.
+
+**Cause**: The `GATEWAY_CONFIG_PATH` environment variable is not reaching the binary, so the `-config` flag defaults to `cfg.yaml` (relative to CWD `/app/`), not `/data/cfg.yaml`.
+
+**Fix**: Ensure the Dockerfile sets `ENV GATEWAY_CONFIG_PATH=/data/cfg.yaml` (present in the shipped image) and that `./cfg.yaml` is mounted to `/data/cfg.yaml` in docker-compose. Verify with `docker compose exec gateway env | grep CONFIG`.
+
+### Docker: `unable to open database file (14)`
+
+**Symptom**: Container restarts in a loop with `failed to open database: ping database: unable to open database file (14)`.
+
+**Cause**: SQLite cannot write to the `/data/` directory because the host bind mount is owned by root, and the container runs as uid 65534.
+
+**Fix**: Change the host `./data/` directory ownership to 65534:
+```bash
+chown 65534:65534 data/
+# Or if chown is denied without sudo:
+docker run --rm -v "$(pwd)/data:/mnt" alpine:3.21 chown 65534:65534 /mnt
+```
+
+### Docker: `bootstrap.token is required in production`
+
+**Symptom**: Logs show `bootstrap: bootstrap.token is required in production when GATEWAY_BOOTSTRAP_TOKEN is set` but no admin is created.
+
+**Cause**: The `.env` file or host environment provides `GATEWAY_BOOTSTRAP_TOKEN`, but `bootstrap.token` in `cfg.yaml` is empty. The gateway requires both to match — this is a fail-closed security design.
+
+**Fix**: Set `bootstrap.token` in `cfg.yaml` to the same value as `GATEWAY_BOOTSTRAP_TOKEN`.
+
+### Docker: `admin_auth must have either jwt_secret or jwt_key_path set`
+
+**Symptom**: Container crashes with `validate config: admin_auth must have either jwt_secret or jwt_key_path set (not both empty)`.
+
+**Cause**: Both `jwt_secret` and `jwt_key_path` are empty strings in `cfg.yaml`.
+
+**Fix**: Generate a JWT secret and set it in `cfg.yaml`:
+```yaml
+admin_auth:
+  jwt_secret: "$(openssl rand -hex 32)"
+```
+
+### Docker: `mkdir /etc/gateway: permission denied`
+
+**Symptom**: Logs show `bootstrap: failed to create directory "/etc/gateway": mkdir /etc/gateway: permission denied`.
+
+**Cause**: `crypto.age_private_key_path` is set to `/etc/gateway/age.key` but the container runs as uid 65534 and cannot write to `/etc/`.
+
+**Fix**: Change `age_private_key_path` to `/data/age.key` (writable volume mount).
+
+### Docker: health endpoint unreachable from host (`Connection reset by peer`)
+
+**Symptom**: `curl http://localhost:8088/health` fails with `Connection reset by peer`, but `curl http://localhost:8080/health` works from inside the container.
+
+**Cause**: `server.host` in `cfg.yaml` is `127.0.0.1`. Docker port forwarding cannot reach loopback addresses inside the container.
+
+**Fix**: Change `server.host` to `0.0.0.0`.
 
 ### Bootstrap admin not created
 
@@ -751,7 +1000,7 @@ services:
 
 **Symptom**: Secret creation fails with encryption errors.
 
-**Fix**: Ensure `crypto.age_private_key_path` points to a valid age private key. Generate one with `age-keygen -o /etc/gateway/age.key`. The gateway auto-generates one if the file doesn't exist at startup.
+**Fix**: Ensure `crypto.age_private_key_path` points to a valid age private key. Generate one with `age-keygen -o /data/age.key`. The gateway auto-generates one if the file doesn't exist at startup.
 
 ### Upstream provider unavailable
 
@@ -763,6 +1012,242 @@ services:
 - The provider's health check endpoint is unreachable.
 
 **Fix**: Check provider health via `POST /api/admin/providers/{id}/test`. Verify the provider is enabled and the `model_mapping` includes the requested model.
+
+---
+
+## Operator Runbooks
+
+### Managing DLP Modes
+
+The DLP (Data Loss Prevention) system operates in three modes:
+
+| Mode | Behavior | When to Use |
+|---|---|---|
+| `block` | Requests with detected secrets are rejected (400) | Production; strict security posture |
+| `redact` | Detected secrets are replaced with `[REDACTED:pattern]` before upstream | Development or permissive environments |
+| `log_only` | Detected secrets are logged but the request proceeds | Debugging; audit trails |
+
+**Enabling runtime DLP overrides**:
+DLP mode can be changed at runtime without restart if `AllowRuntimeOverrides: true` is set:
+
+```bash
+# Switch to log-only mode for debugging
+curl -X PUT /api/admin/security/runtime/dlp \
+  -H "Authorization: Bearer $JWT" \
+  -H "Content-Type: application/json" \
+  -d '{"enabled":true,"mode":"log_only"}'
+
+# Switch back to block mode
+curl -X PUT /api/admin/security/runtime/dlp \
+  -H "Authorization: Bearer $JWT" \
+  -H "Content-Type: application/json" \
+  -d '{"enabled":true,"mode":"block"}'
+
+# Disable override (revert to config default)
+curl -X PUT /api/admin/security/runtime/dlp \
+  -H "Authorization: Bearer $JWT" \
+  -H "Content-Type: application/json" \
+  -d '{"enabled":false}'
+```
+
+**Viewing current DLP config**:
+```bash
+curl /api/admin/security/config \
+  -H "Authorization: Bearer $JWT"
+```
+
+### Managing Approval Policies
+
+High-risk commands can require manual approval before execution.
+
+**Approval lifecycle**:
+1. Agent submits a request containing a high-risk command
+2. Gateway returns `202 Accepted` with an approval ID
+3. Admin reviews the command in the UI or via API
+4. Admin approves or rejects the request
+5. Agent retries the request with the approval ID
+
+**Approving a pending command**:
+```bash
+curl -X POST /api/admin/approvals/{approvalId}/approve \
+  -H "Authorization: Bearer $JWT" \
+  -H "Content-Type: application/json" \
+  -d '{"reason":"Approved for production deployment"}'
+```
+
+**Rejecting a pending command**:
+```bash
+curl -X POST /api/admin/approvals/{approvalId}/reject \
+  -H "Authorization: Bearer $JWT" \
+  -H "Content-Type: application/json" \
+  -d '{"reason":"Command exceeds defined scope"}'
+```
+
+**Listing pending approvals**:
+```bash
+curl /api/admin/approvals \
+  -H "Authorization: Bearer $JWT"
+```
+
+**Automatic expiry**:
+Pending approvals expire automatically after the configured TTL (default 15 minutes). The expiry service runs on a configurable interval.
+
+### Handling Security Incidents
+
+**Incident: Unexpected secret in request or response**:
+1. Check audit logs for the affected request
+2. Identify the user who submitted the request
+3. Review the user's command permission level
+4. Consider temporarily disabling the user via kill switch
+5. Rotate the affected secret if it was a real credential
+
+```bash
+# Disable a specific user
+curl -X POST /api/admin/killswitch/user/{userId} \
+  -H "Authorization: Bearer $JWT" \
+  -d '{"enabled":false}'
+
+# Enable after investigation
+curl -X POST /api/admin/killswitch/user/{userId} \
+  -H "Authorization: Bearer $JWT" \
+  -d '{"enabled":true}'
+```
+
+**Incident: SSRF attempt detected**:
+1. Check audit logs for the source IP and user
+2. Block the source IP at the network level if attack continues
+3. Review provider configuration for misconfigured base URLs
+
+**Incident: Kill switch activated accidentally**:
+```bash
+# Check current state
+curl /api/admin/killswitch
+
+# Reset to normal
+curl -X POST /api/admin/killswitch \
+  -H "Authorization: Bearer $JWT" \
+  -H "Content-Type: application/json" \
+  -d '{"state":"normal"}'
+```
+
+### Verifying Audit Chain Integrity
+
+The audit log maintains a cryptographic chain (similar to blockchain) where each record's hash includes the previous record's hash.
+
+**Verify the entire chain**:
+```bash
+curl /api/admin/logs/verify \
+  -H "Authorization: Bearer $JWT"
+```
+
+Response:
+```json
+{
+  "chain_verified": true,
+  "total_records": 1523,
+  "verified_records": 1523,
+  "failed_records": 0,
+  "first_failure": null
+}
+```
+
+**Verify a specific record**:
+```json
+{
+  "record_id": 42,
+  "actor": "admin",
+  "action": "secret_create",
+  "record_hash": "abc123...",
+  "chain_verified": true,
+  "verification": {
+    "valid": true,
+    "reason": "hash_matches"
+  }
+}
+```
+
+**Export audit logs for external analysis**:
+```bash
+curl "/api/admin/logs?since=2025-06-01T00:00:00Z&until=2025-06-30T23:59:59Z&limit=1000" \
+  -H "Authorization: Bearer $JWT"
+```
+
+---
+
+## Security Hardening Checklist
+
+Deploy the gateway securely with this checklist:
+
+### Network Security
+- [ ] Bind gateway to `127.0.0.1` or internal interface only (not `0.0.0.0`) **except for Docker**, where `0.0.0.0` is required for port forwarding.
+- [ ] Place gateway behind a reverse proxy (nginx, Caddy) for TLS termination
+- [ ] Configure firewall rules to restrict access to the gateway port
+- [ ] Use network segmentation to isolate the gateway from other services
+
+### Authentication and Authorization
+- [ ] Set a strong `bootstrap.token` in `cfg.yaml` before first startup
+- [ ] Set `GATEWAY_BOOTSTRAP_TOKEN` environment variable to the same value (both must match) — never hardcode it
+- [ ] Delete the initial admin and create a new one with a strong password
+- [ ] Enable MFA for admin accounts (if supported by your IdP)
+- [ ] Rotate admin passwords regularly
+- [ ] Use short session TTLs for admin accounts (1 hour or less)
+- [ ] Review active sessions periodically and revoke unused ones
+
+### Secret Management
+- [ ] Generate a new age key: `age-keygen -o /etc/gateway/age.key`
+- [ ] Restrict age key file permissions: `chmod 600 /etc/gateway/age.key`
+- [ ] Never store raw API keys in configuration files
+- [ ] Use provider key aliases instead of embedding keys in requests
+- [ ] Rotate API keys periodically (at provider level, then update alias)
+- [ ] Audit secret usage via the Admin UI
+
+### Command Safety
+- [ ] Set `command_permission_level: 0` (PermLow) for untrusted agents
+- [ ] Set `command_permission_level: 1` (PermMedium) for agents that need package installation
+- [ ] Only grant `command_permission_level: 3` (PermFull) to fully trusted agents
+- [ ] Review pending approvals regularly
+- [ ] Set appropriate approval TTL (15 minutes is default)
+
+### DLP Configuration
+- [ ] Set `dlp.mode: block` in production
+- [ ] Enable `allow_runtime_overrides: true` for operational flexibility
+- [ ] Review DLP findings in audit logs
+- [ ] Add custom patterns if your environment uses non-standard secret formats
+
+### Egress Policy
+- [ ] Verify provider base URLs do not point to private IPs
+- [ ] Test SSRF protections with `http://127.0.0.1` and `http://169.254.169.254`
+- [ ] Configure allowed redirect targets if providers use redirects
+
+### Monitoring and Logging
+- [ ] Enable structured logging (JSON format in production)
+- [ ] Ship logs to a central log aggregation system
+- [ ] Set up alerts for kill switch state changes
+- [ ] Monitor quota usage to detect anomalies
+- [ ] Verify audit chain integrity regularly
+- [ ] Review blocked command events for policy violations
+
+### Database Security
+- [ ] Place `data/` directory on an encrypted filesystem
+- [ ] Back up the database regularly
+- [ ] Never expose the database file directly
+- [ ] Use WAL mode (enabled by default) for concurrent access
+
+### Docker/Container Security
+- [ ] Run gateway as non-root user (UID 65534 is configured in Dockerfile)
+- [ ] Ensure `./data/` host directory is owned by uid 65534 (or world-writable) so SQLite can create the database
+- [ ] Mount configuration as read-only (`:ro`)
+- [ ] Use read-only root filesystem where possible
+- [ ] Scan container images for vulnerabilities regularly
+- [ ] Pin base image versions (not `latest`)
+
+### Regular Security Reviews
+- [ ] Review audit logs weekly
+- [ ] Check for unauthorized session activity
+- [ ] Verify audit chain integrity monthly
+- [ ] Update dependencies to patch security vulnerabilities
+- [ ] Review user access and remove unused accounts
+- [ ] Test incident response procedures
 
 ---
 

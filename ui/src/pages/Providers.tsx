@@ -899,8 +899,9 @@ export default function ProvidersPage() {
         />
         {createMutation.isError && (
           <p className="mt-3 text-sm text-destructive">
-            {(createMutation.error as Error)?.message ??
-              "Failed to create provider"}
+            {createMutation.error && typeof createMutation.error === 'object' && 'response' in createMutation.error
+              ? (createMutation.error as { response?: { data?: { message?: string } } }).response?.data?.message ?? "Failed to create provider"
+              : "Failed to create provider"}
           </p>
         )}
       </Modal>
@@ -937,8 +938,9 @@ export default function ProvidersPage() {
         />
         {updateMutation.isError && (
           <p className="mt-3 text-sm text-destructive">
-            {(updateMutation.error as Error)?.message ??
-              "Failed to update provider"}
+            {updateMutation.error && typeof updateMutation.error === 'object' && 'response' in updateMutation.error
+              ? (updateMutation.error as { response?: { data?: { message?: string } } }).response?.data?.message ?? "Failed to update provider"
+              : "Failed to update provider"}
           </p>
         )}
         {/* Health test result in edit dialog */}

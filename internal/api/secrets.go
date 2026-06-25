@@ -64,10 +64,15 @@ type rotateSecretRequest struct {
 
 // ---- Handlers ----
 
-// HandleCreate handles POST /api/admin/secrets — creates a new secret alias.
+// HandleCreate handles POST /api/admin/secrets - creates a new secret alias.
 // Returns 201 with alias name and masked key on success.
 func (h *SecretsHandler) HandleCreate(w http.ResponseWriter, r *http.Request) {
 	if !h.adminOnly(w, r) {
+		return
+	}
+
+	if h.manager == nil {
+		WriteError(w, errors.ErrInternalServer("Secrets manager not configured"))
 		return
 	}
 
@@ -115,10 +120,17 @@ func (h *SecretsHandler) HandleCreate(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// HandleList handles GET /api/admin/secrets — lists all secret aliases.
+// HandleList handles GET /api/admin/secrets - lists all secret aliases.
 // All values are masked; raw keys are never exposed.
 func (h *SecretsHandler) HandleList(w http.ResponseWriter, r *http.Request) {
 	if !h.adminOnly(w, r) {
+		return
+	}
+
+	if h.manager == nil {
+		WriteJSON(w, http.StatusOK, map[string]interface{}{
+			"aliases": []interface{}{},
+		})
 		return
 	}
 
@@ -128,10 +140,15 @@ func (h *SecretsHandler) HandleList(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// HandleRotate handles PUT /api/admin/secrets/{alias}/rotate — rotates an alias key.
+// HandleRotate handles PUT /api/admin/secrets/{alias}/rotate - rotates an alias key.
 // The alias name is extracted from the chi URL parameter.
 func (h *SecretsHandler) HandleRotate(w http.ResponseWriter, r *http.Request) {
 	if !h.adminOnly(w, r) {
+		return
+	}
+
+	if h.manager == nil {
+		WriteError(w, errors.ErrInternalServer("Secrets manager not configured"))
 		return
 	}
 
@@ -170,10 +187,15 @@ func (h *SecretsHandler) HandleRotate(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// HandleDelete handles DELETE /api/admin/secrets/{alias} — removes a secret alias.
+// HandleDelete handles DELETE /api/admin/secrets/{alias} - removes a secret alias.
 // The alias name is extracted from the chi URL parameter.
 func (h *SecretsHandler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 	if !h.adminOnly(w, r) {
+		return
+	}
+
+	if h.manager == nil {
+		WriteError(w, errors.ErrInternalServer("Secrets manager not configured"))
 		return
 	}
 

@@ -8,28 +8,58 @@ import (
 	"database/sql"
 )
 
+type AdminSession struct {
+	ID               string
+	AdminUserID      int64
+	RefreshTokenHash string
+	CsrfSecretHash   string
+	ExpiresAt        string
+	RevokedAt        sql.NullString
+	LastSeenAt       sql.NullString
+	ClientIp         string
+	UserAgent        string
+	CreatedAt        string
+}
+
 type AdminUser struct {
-	ID           int64
-	Username     string
-	PasswordHash string
-	CreatedAt    string
+	ID                 int64
+	Username           string
+	PasswordHash       string
+	MustChangePassword int64
+	FailedLoginCount   int64
+	LockedUntil        sql.NullString
+	LastLoginAt        sql.NullString
+	PasswordChangedAt  sql.NullString
+	CreatedAt          string
 }
 
 type AuditLog struct {
-	ID        int64
-	Actor     string
-	Action    string
-	Target    string
-	Details   string
-	CreatedAt string
+	ID           int64
+	Actor        string
+	Action       string
+	Target       string
+	Details      string
+	PrevHash     string
+	RecordHash   string
+	ChainVersion int64
+	RequestID    string
+	ActorType    string
+	CreatedAt    string
 }
 
 type CommandApproval struct {
-	ID             int64
-	CommandCheckID int64
-	Status         string
-	ApprovedBy     sql.NullString
-	CreatedAt      string
+	ID              int64
+	CommandCheckID  int64
+	Status          string
+	ApprovedBy      sql.NullString
+	Source          string
+	ToolName        string
+	RedactedPayload string
+	PolicyDecision  string
+	ExpiresAt       sql.NullString
+	ResolvedAt      sql.NullString
+	DecisionReason  string
+	CreatedAt       string
 }
 
 type CommandCheck struct {
@@ -87,11 +117,15 @@ type Request struct {
 }
 
 type SafetyEvent struct {
-	ID          int64
-	EventType   string
-	Description string
-	UserID      int64
-	CreatedAt   string
+	ID              int64
+	EventType       string
+	Description     string
+	UserID          int64
+	Stage           string
+	Action          string
+	MatchedPatterns string
+	RedactedPreview string
+	CreatedAt       string
 }
 
 type SecretAlias struct {
